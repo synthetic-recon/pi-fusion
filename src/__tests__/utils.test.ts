@@ -2,7 +2,7 @@
  * Tests for pi-fusion utilities.
  */
 
-import { extractJson, mapWithConcurrencyLimit, stripTrailingCommas, truncateToBytes } from "../utils.ts";
+import { extractJson, extractJsonMatching, mapWithConcurrencyLimit, stripTrailingCommas, truncateToBytes } from "../utils.ts";
 import { eq, test } from "./_harness.ts";
 
 test("extractJson parses plain JSON", () => {
@@ -62,6 +62,26 @@ test("extractJson ignores {brace} tokens in prose around JSON", () => {
 test("extractJson repairs trailing commas inside prose-surrounded JSON", () => {
 	const text = 'Prose {example} before\n{"ok":true,"items":["a","b",],}\nand {trailing} prose after';
 	eq(extractJson(text), { ok: true, items: ["a", "b"] }, "trailing commas repaired");
+});
+
+test("extractJsonMatching validates candidates and skips past an empty example", () => {
+	const validate = (parsed: unknown): { consensus: string[] } | undefined => {
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const obj = parsed as Record<string, unknown>;
+		return Array.isArray(obj.consensus) ? { consensus: obj.consensus.map(String) } : undefined;
+	};
+	const result = extractJsonMatching('Example: {} followed by Actual: {"consensus":["agreed"]}', validate);
+	eq(result, { consensus: ["agreed"] }, "empty example does not shadow the real payload");
+});
+
+test("extractJsonMatching finds the real JSON outside a ts fence containing JSON-like text", () => {
+	const validate = (parsed: unknown): { consensus: string[] } | undefined => {
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const obj = parsed as Record<string, unknown>;
+		return Array.isArray(obj.consensus) ? { consensus: obj.consensus.map(String) } : undefined;
+	};
+	const text = ['Example code:', '```ts', 'const x = {"a": 1};', '```', 'Result:', '{"consensus": ["x"]}'].join("\n");
+	eq(extractJsonMatching(text, validate), { consensus: ["x"] }, "payload outside the ts fence wins");
 });
 
 test("mapWithConcurrencyLimit runs all tasks", async () => {

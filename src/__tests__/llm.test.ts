@@ -27,6 +27,7 @@ import {
 	JUDGE_SYSTEM_PROMPT,
 	panelToolContext,
 	resolveModelReasoning,
+	sanitizeProviderError,
 	sumUsage,
 	ToolLoopError,
 } from "../llm.ts";
@@ -334,6 +335,48 @@ test("panelToolContext preserves prototype methods, blocks nested tools, and exp
 	eq(outerExecuteCalled, false, "outer executeTool is never invoked");
 });
 
+test("panelToolContext handles non-configurable Pi 1.1 tools and executeTool descriptors", async () => {
+	class FakeCtx {
+		cwd = "/tmp";
+		thinkingLevel = "low" as ThinkingLevel;
+		isProjectTrusted() { return true; }
+	}
+	const outer = new FakeCtx();
+	let outerExecuteCalled = false;
+	Object.defineProperties(outer, {
+		tools: {
+			get: () => [{ name: "read" }],
+			enumerable: true,
+			configurable: false,
+		},
+		executeTool: {
+			value: async () => {
+				outerExecuteCalled = true;
+				return { isError: false };
+			},
+			writable: false,
+			configurable: false,
+		},
+		model: {
+			value: fakeModel("outer", "o"),
+			configurable: false,
+		},
+	});
+	const panelModel = fakeModel("panel", "p");
+	const child = panelToolContext(outer as unknown as ExtensionContext, panelModel, "high");
+
+	eq((child as unknown as { isProjectTrusted(): boolean }).isProjectTrusted(), true, "prototype methods survive");
+	if (child.model !== panelModel) throw new Error("panelist model is exposed on the child context");
+	eq(child.thinkingLevel, "high", "panelist thinking level is exposed");
+	eq(child.tools, [], "outer tools must not leak into panel tools");
+	if (child.executeTool === (outer as unknown as { executeTool: unknown }).executeTool) {
+		throw new Error("outer executeTool must not be reused");
+	}
+	const blocked = await child.executeTool("fusion", {}) as any;
+	eq(blocked.isError, true, "nested tool calls fail closed");
+	eq(outerExecuteCalled, false, "outer executeTool is never invoked");
+});
+
 test("panelToolContext also works for a plain non-tool ExtensionContext", async () => {
 	const outer = { cwd: "/tmp" } as ExtensionContext;
 	const panelModel = fakeModel("panel", "p");
@@ -427,6 +470,121 @@ test("sumUsage sums every token and cost field and preserves optional fields onl
 	eq(zeroReasoning.reasoning, 0, "zero reasoning remains zero");
 });
 
+test("sumUsage is defensive against missing, partial, and non-finite fields", () => {
+	const missingCost = {
+		input: 1,
+		output: 2,
+		cacheRead: 3,
+		cacheWrite: 4,
+		totalTokens: 10,
+	} as unknown as Usage;
+	const partialCost = {
+		input: 5,
+		output: 6,
+		cacheRead: 0,
+		cacheWrite: 0,
+		totalTokens: 11,
+		cost: { input: 0.5 },
+		reasoning: Number.NaN,
+		cacheWrite1h: Number.POSITIVE_INFINITY,
+	} as unknown as Usage;
+	const summed = sumUsage([missingCost, partialCost]);
+	if (!summed) throw new Error("expected aggregated usage");
+	eq(summed.input, 6, "input sums");
+	eq(summed.output, 8, "output sums");
+	eq(summed.totalTokens, 21, "totalTokens sums");
+	eq(summed.cost, { input: 0.5, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 }, "missing cost defaults to zero");
+	eq(Object.hasOwn(summed, "reasoning"), false, "non-finite reasoning is ignored");
+	eq(Object.hasOwn(summed, "cacheWrite1h"), false, "non-finite cacheWrite1h is ignored");
+	const numbers = [
+		summed.input,
+		summed.output,
+		summed.cacheRead,
+		summed.cacheWrite,
+		summed.totalTokens,
+		summed.cost.input,
+		summed.cost.output,
+		summed.cost.cacheRead,
+		summed.cost.cacheWrite,
+		summed.cost.total,
+	];
+	if (!numbers.every((n) => Number.isFinite(n))) throw new Error("sumUsage produced a non-finite number");
+	if (JSON.stringify(summed).includes("null")) throw new Error("NaN leaked into summed usage");
+});
+
+test("executePanelModel sanitizes raw provider errors so secrets never leak", async () => {
+	const model = fakeModel("openai", "panel");
+	const secret = "secret-prompt-token-XYZ api-key-sk-123";
+	const { registry } = registryWithMessages([
+		fauxAssistantMessage("", { stopReason: "error", errorMessage: secret }),
+	]);
+	const result = await executePanelModel({
+		registry,
+		model,
+		taskText: secret,
+		maxOutputTokens: 256,
+		temperature: 0.2,
+		toolDefs: [],
+		maxToolCalls: 4,
+		ctx: { cwd: "/tmp" } as ExtensionContext,
+	});
+	eq(result.error, "provider call failed", "raw error text is replaced with a safe classification");
+	if (JSON.stringify(result).includes("secret-prompt-token-XYZ") || JSON.stringify(result).includes("sk-123")) {
+		throw new Error("raw provider error text leaked into PanelResult");
+	}
+	eq(sanitizeProviderError(new Error("Payment Required: insufficient_quota")), "insufficient credits or quota exceeded", "credit/quota classified");
+	eq(sanitizeProviderError(new Error("HTTP 429 too many requests")), "rate limited (429)", "rate limit keeps classifyAllPanelFailure compatibility");
+	eq(sanitizeProviderError(new Error("request aborted by user")), "request aborted", "abort classified");
+	eq(sanitizeProviderError(new Error("upstream timed out")), "provider request timed out", "timeout classified");
+	eq(sanitizeProviderError(new Error("invalid api key")), "provider authentication failed", "auth classified");
+	eq(sanitizeProviderError(new Error("404 not found")), "model or provider endpoint not found", "not found classified");
+	eq(sanitizeProviderError(new Error("overloaded")), "provider service unavailable", "overload classified");
+	eq(sanitizeProviderError("weird failure"), "provider call failed", "unknown classified safely");
+});
+
+test("tool loop forwards out.isError and trips the circuit breaker after 3 errors", async () => {
+	const model = fakeModel("openai", "m");
+	const failingTool = {
+		name: "probe",
+		description: "probe",
+		parameters: { type: "object", properties: {} },
+		async execute() {
+			return { content: [{ type: "text", text: "exit 1" }], details: {}, isError: true };
+		},
+	} as any;
+	const events: boolean[] = [];
+	const { registry, calls } = registryWithMessages([
+		toolTurn("probe", { i: 1 }),
+		toolTurn("probe", { i: 2 }),
+		toolTurn("probe", { i: 3 }),
+		fauxAssistantMessage("final answer"),
+	]);
+	const result = await callModelWithTools(
+		registry,
+		model,
+		"system",
+		"task",
+		256,
+		0.3,
+		undefined,
+		[failingTool],
+		10,
+		{ cwd: "/tmp" } as ExtensionContext,
+		(event) => events.push(event.ok),
+	);
+	eq(result.toolCalls, [
+		{ name: "probe", ok: false },
+		{ name: "probe", ok: false },
+		{ name: "probe", ok: false },
+	], "isError results are recorded as failed tool calls");
+	eq(events, [false, false, false], "onToolEvent receives ok: false for isError results");
+	eq(result.cappedOut, true, "3 consecutive errors trip the circuit breaker");
+	eq(result.turns, 4, "three error turns plus forced final turn");
+	const toolResults = calls[3].context.messages.filter((m) => m.role === "toolResult") as Array<{ isError?: boolean }>;
+	eq(toolResults.length, 3, "all three tool results are in the transcript");
+	eq(toolResults.every((m) => m.isError === true), true, "toolResult messages carry isError: true");
+});
+
 test("multi-turn usage sums across turns and feeds cumulative panel diagnostics", async () => {
 	const model = fakeModel("openai", "m");
 	const firstUsage = makeUsage({ input: 100, output: 10, cacheRead: 5, totalTokens: 115, reasoning: 2 });
@@ -478,7 +636,7 @@ test("mid-loop failure preserves partial tool progress and raw usage", async () 
 		maxToolCalls: 5,
 		ctx: { cwd: "/tmp" } as ExtensionContext,
 	});
-	eq(panel.error, "network down", "error message is surfaced");
+	eq(panel.error, "provider call failed", "raw error message is sanitized");
 	eq(panel.content, "", "failed panel has no content");
 	eq(panel.tools, { turns: 1, tool_calls: [{ name: "probe", ok: true }], capped: false }, "partial tools are preserved");
 	eq(panel.rawUsage?.input, 10, "partial raw usage is preserved");
@@ -655,8 +813,52 @@ test("executePanelModel classifies empty output as failure and catches errors", 
 	const failing = registryWithMessages([new Error("stream exploded")]);
 	const failedResult = await executePanelModel({ ...base, registry: failing.registry, toolDefs: [] });
 	eq(failedResult.content, "", "failed content is empty");
-	eq(failedResult.error, "stream exploded", "thrown error is returned as panel error");
+	eq(failedResult.error, "provider call failed", "thrown error is sanitized");
 	eq(failedResult.diagnostics, undefined, "no diagnostics on a failed single-turn call");
+});
+
+test("executeJudgeAnalysis scans past an Example {} for the real analysis without retrying", async () => {
+	const judge = fakeModel("openai", "judge", { contextWindow: 8000 });
+	const { registry, calls } = registryWithMessages([
+		fauxAssistantMessage('Example: {} followed by\nActual: {"consensus":["agreed"]}', { stopReason: "stop" }),
+	]);
+	const result = await executeJudgeAnalysis({
+		registry,
+		judge,
+		taskText: "task",
+		responses: judgeResponses,
+		maxCompletionTokens: 512,
+		temperature: 0.1,
+		parseAnalysis,
+	});
+	eq(result.analysis?.consensus, ["agreed"], "valid analysis after an empty example is extracted");
+	eq(calls.length, 1, "no retry is needed when a later balanced object validates");
+});
+
+test("executeJudgeAnalysis ignores JSON-looking ts fence and extracts the real payload outside it", async () => {
+	const judge = fakeModel("openai", "judge", { contextWindow: 8000 });
+	const text = [
+		"Example code:",
+		"```ts",
+		'const x = {"a": 1};',
+		"```",
+		"Result:",
+		'{"consensus": ["x"]}',
+	].join("\n");
+	const { registry, calls } = registryWithMessages([
+		fauxAssistantMessage(text, { stopReason: "stop" }),
+	]);
+	const result = await executeJudgeAnalysis({
+		registry,
+		judge,
+		taskText: "task",
+		responses: judgeResponses,
+		maxCompletionTokens: 512,
+		temperature: 0.1,
+		parseAnalysis,
+	});
+	eq(result.analysis?.consensus, ["x"], "payload outside the ts fence is extracted");
+	eq(calls.length, 1, "no retry when the outside payload validates");
 });
 
 test("executeJudgeAnalysis parses a response and includes the system prompt in both channels", async () => {

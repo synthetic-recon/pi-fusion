@@ -30,7 +30,7 @@ import type {
 	PanelToolUsage,
 	PanelUsage,
 } from "./types.ts";
-import { extractJson, truncateToBytes } from "./utils.ts";
+import { extractJsonMatching, truncateToBytes } from "./utils.ts";
 
 type ToolContent = ToolResultMessage["content"];
 
@@ -345,10 +345,15 @@ export function panelToolContext(
 	model: Model<Api>,
 	reasoning?: ThinkingLevel,
 ): ExtensionToolContext {
-	const toolCtx = Object.create(
-		Object.getPrototypeOf(ctx),
-		Object.getOwnPropertyDescriptors(ctx),
-	) as ExtensionToolContext;
+	// Pi 1.0/1.1's ExtensionRunner.createToolContext defines `tools` and `executeTool`
+	// with `configurable: false`, so they must be dropped from the copied descriptors
+	// before overriding them on the child — otherwise defineProperties throws
+	// `TypeError: Cannot redefine property: tools`.
+	const descriptors = Object.getOwnPropertyDescriptors(ctx);
+	Reflect.deleteProperty(descriptors, "tools");
+	Reflect.deleteProperty(descriptors, "executeTool");
+	Reflect.deleteProperty(descriptors, "model");
+	Reflect.deleteProperty(descriptors, "thinkingLevel");
 	const executeTool: ExtensionToolContext["executeTool"] = async (name) => ({
 		toolCall: { type: "toolCall", id: "panel/0", name, arguments: {} },
 		result: {
@@ -357,15 +362,64 @@ export function panelToolContext(
 		},
 		isError: true,
 	});
-	// Pi 1.1's ExtensionContext exposes `thinkingLevel` (no getThinkingLevel method on ctx).
-	const overrides: PropertyDescriptorMap = {
-		tools: { value: [], enumerable: true, configurable: true, writable: true },
-		executeTool: { value: executeTool, enumerable: true, configurable: true, writable: true },
-		model: { value: model, enumerable: true, configurable: true, writable: true },
-		thinkingLevel: { value: reasoning, enumerable: true, configurable: true, writable: true },
-	};
-	Object.defineProperties(toolCtx, overrides);
+	const toolCtx = Object.create(Object.getPrototypeOf(ctx), {
+		...descriptors,
+		// Pi 1.1's ExtensionContext exposes `thinkingLevel` (no getThinkingLevel method on ctx).
+		tools: { value: [], enumerable: true, configurable: true },
+		executeTool: { value: executeTool, enumerable: true, configurable: true },
+		model: { value: model, enumerable: true, configurable: true },
+		thinkingLevel: { value: reasoning ?? "off", enumerable: true, configurable: true },
+	}) as ExtensionToolContext;
 	return toolCtx;
+}
+
+/**
+ * Reduce a raw provider error to a fixed, user-safe classification. Raw provider text can
+ * echo prompts, credentials, or request payloads, so it must never reach `failed_models`
+ * or model-visible tool results. The fixed strings deliberately keep classifyAllPanelFailure
+ * compatible (it matches "credit"/"quota"/"billing" and "rate limit"/"429").
+ */
+export function sanitizeProviderError(err: unknown): string {
+	const raw = (err instanceof Error ? err.message : String(err)).toLowerCase();
+	if (
+		raw.includes("credit") ||
+		raw.includes("quota") ||
+		raw.includes("billing") ||
+		raw.includes("insufficient_quota") ||
+		raw.includes("402")
+	) {
+		return "insufficient credits or quota exceeded";
+	}
+	if (
+		raw.includes("rate limit") ||
+		raw.includes("rate_limit") ||
+		raw.includes("too many requests") ||
+		/\b429\b/.test(raw)
+	) {
+		return "rate limited (429)";
+	}
+	if (raw.includes("aborted") || raw.includes("abort") || raw.includes("cancel")) {
+		return "request aborted";
+	}
+	if (raw.includes("timeout") || raw.includes("timed out") || raw.includes("etimedout")) {
+		return "provider request timed out";
+	}
+	if (
+		raw.includes("unauthorized") ||
+		raw.includes("authentication") ||
+		raw.includes("invalid api key") ||
+		raw.includes("no api key") ||
+		/\b401\b|\b403\b/.test(raw)
+	) {
+		return "provider authentication failed";
+	}
+	if (raw.includes("not found") || /\b404\b/.test(raw)) {
+		return "model or provider endpoint not found";
+	}
+	if (raw.includes("overloaded") || /\b50[0234]\b|\b529\b/.test(raw)) {
+		return "provider service unavailable";
+	}
+	return "provider call failed";
 }
 
 /** Execute one tool call, push its result message, and report success. Never throws. */
@@ -386,15 +440,16 @@ async function executeToolCall(
 		// Cancellation flows through the explicit `signal` arg, which every built-in
 		// tool honors (verified); no ctx.signal override is needed.
 		const out = await def.execute(tc.id, args, signal, undefined, panelToolContext(ctx, model, reasoning));
+		const isError = out.isError === true;
 		messages.push({
 			role: "toolResult",
 			toolCallId: tc.id,
 			toolName: tc.name,
 			content: truncateToolContent(out.content),
-			isError: false,
+			isError,
 			timestamp: Date.now(),
 		});
-		return true;
+		return !isError;
 	} catch (err) {
 		const text = err instanceof Error ? err.message : String(err);
 		messages.push({
@@ -464,6 +519,7 @@ export function getTextContent(message: AssistantMessage): string {
 export function sumUsage(usages: Array<Usage | undefined>): Usage | undefined {
 	const present = usages.filter((u): u is Usage => u !== undefined);
 	if (present.length === 0) return undefined;
+	const finite = (n: unknown): number => (typeof n === "number" && Number.isFinite(n) ? n : 0);
 	const total: Usage = {
 		input: 0,
 		output: 0,
@@ -477,21 +533,22 @@ export function sumUsage(usages: Array<Usage | undefined>): Usage | undefined {
 	let hasReasoning = false;
 	let reasoning = 0;
 	for (const usage of present) {
-		total.input += usage.input;
-		total.output += usage.output;
-		total.cacheRead += usage.cacheRead;
-		total.cacheWrite += usage.cacheWrite;
-		total.totalTokens += usage.totalTokens;
-		total.cost.input += usage.cost.input;
-		total.cost.output += usage.cost.output;
-		total.cost.cacheRead += usage.cost.cacheRead;
-		total.cost.cacheWrite += usage.cost.cacheWrite;
-		total.cost.total += usage.cost.total;
-		if (typeof usage.cacheWrite1h === "number") {
+		total.input += finite(usage.input);
+		total.output += finite(usage.output);
+		total.cacheRead += finite(usage.cacheRead);
+		total.cacheWrite += finite(usage.cacheWrite);
+		total.totalTokens += finite(usage.totalTokens);
+		const cost = usage.cost as Partial<Usage["cost"]> | undefined;
+		total.cost.input += finite(cost?.input);
+		total.cost.output += finite(cost?.output);
+		total.cost.cacheRead += finite(cost?.cacheRead);
+		total.cost.cacheWrite += finite(cost?.cacheWrite);
+		total.cost.total += finite(cost?.total);
+		if (typeof usage.cacheWrite1h === "number" && Number.isFinite(usage.cacheWrite1h)) {
 			hasCacheWrite1h = true;
 			cacheWrite1h += usage.cacheWrite1h;
 		}
-		if (typeof usage.reasoning === "number") {
+		if (typeof usage.reasoning === "number" && Number.isFinite(usage.reasoning)) {
 			hasReasoning = true;
 			reasoning += usage.reasoning;
 		}
@@ -613,7 +670,7 @@ export async function executePanelModel(params: ExecutePanelModelParams): Promis
 			...(rawUsage ? { rawUsage } : {}),
 		};
 	} catch (err) {
-		const message = err instanceof Error ? err.message : String(err);
+		const message = sanitizeProviderError(err);
 		if (err instanceof ToolLoopError) {
 			rawUsage = err.rawUsage;
 			if (err.turns > 0 || err.toolCalls.length > 0) {
@@ -704,7 +761,7 @@ export async function executeJudgeAnalysis(params: ExecuteJudgeAnalysisParams): 
 			);
 			lastMessage = judgeResponse;
 			usages.push(judgeResponse.usage);
-			const analysis = parseAnalysis(extractJson(getTextContent(judgeResponse)));
+			const analysis = extractJsonMatching(getTextContent(judgeResponse), parseAnalysis);
 			if (analysis) {
 				return {
 					analysis,

@@ -44,36 +44,66 @@ export function truncateToBytes(text: string, maxBytes: number, suffix = ""): st
 }
 
 export function extractJson<T>(text: string): T | undefined {
+	return extractJsonMatching<T>(text, (v) => v as T);
+}
+
+/**
+ * Extract the first JSON candidate from `text` that `validate` accepts. Candidate scan order:
+ * 1. `trimmed` directly
+ * 2. `json`-tagged fenced blocks
+ * 3. balanced `{...}` spans in the whole text (so an example fence or an earlier `{}` cannot
+ *    shadow the real payload later in the text)
+ * 4. non-JSON fenced blocks (only if nothing earlier passed)
+ * 5. greedy `\{[\s\S]*\}` fallback
+ */
+export function extractJsonMatching<T>(
+	text: string,
+	validate: (parsed: unknown) => T | undefined,
+): T | undefined {
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
 
-	const direct = tryParseJson<T>(trimmed);
-	if (direct !== undefined) return direct;
-
-	// Scan every fenced block, preferring json-tagged ones before other languages.
-	const fences = extractFencedBlocks(trimmed);
-	const orderedFences = [
-		...fences.filter((fence) => fence.tag === "json"),
-		...fences.filter((fence) => fence.tag !== "json"),
-	];
-	for (const fence of orderedFences) {
-		const parsed = tryParseJson<T>(fence.content.trim());
-		if (parsed !== undefined) return parsed;
-		const balanced = extractBalancedJson<T>(fence.content);
-		if (balanced !== undefined) return balanced;
+	const direct = tryParseJson(trimmed);
+	if (direct !== undefined) {
+		const accepted = validate(direct);
+		if (accepted !== undefined) return accepted;
 	}
 
-	// Scan balanced { ... } spans (respecting string literals/escapes) before greedy fallback.
-	const balanced = extractBalancedJson<T>(trimmed);
+	const fences = extractFencedBlocks(trimmed);
+	for (const fence of fences) {
+		if (fence.tag !== "json") continue;
+		const fromFence = matchJsonInText(fence.content, validate);
+		if (fromFence !== undefined) return fromFence;
+	}
+
+	const balanced = extractBalancedJsonMatching(trimmed, validate);
 	if (balanced !== undefined) return balanced;
+
+	for (const fence of fences) {
+		if (fence.tag === "json") continue;
+		const fromFence = matchJsonInText(fence.content, validate);
+		if (fromFence !== undefined) return fromFence;
+	}
 
 	// Last-resort greedy span (e.g. malformed inner braces in strings/prose).
 	const brace = trimmed.match(/\{[\s\S]*\}/);
 	if (brace) {
-		const parsed = tryParseJson<T>(brace[0]);
-		if (parsed !== undefined) return parsed;
+		const parsed = tryParseJson(brace[0]);
+		if (parsed !== undefined) {
+			const accepted = validate(parsed);
+			if (accepted !== undefined) return accepted;
+		}
 	}
 	return undefined;
+}
+
+function matchJsonInText<T>(text: string, validate: (parsed: unknown) => T | undefined): T | undefined {
+	const parsed = tryParseJson(text.trim());
+	if (parsed !== undefined) {
+		const accepted = validate(parsed);
+		if (accepted !== undefined) return accepted;
+	}
+	return extractBalancedJsonMatching(text, validate);
 }
 
 function extractFencedBlocks(text: string): Array<{ tag: string; content: string }> {
@@ -86,7 +116,10 @@ function extractFencedBlocks(text: string): Array<{ tag: string; content: string
 	return blocks;
 }
 
-function extractBalancedJson<T>(text: string): T | undefined {
+function extractBalancedJsonMatching<T>(
+	text: string,
+	validate: (parsed: unknown) => T | undefined,
+): T | undefined {
 	for (let start = 0; start < text.length; start++) {
 		if (text[start] !== "{") continue;
 		let depth = 0;
@@ -107,8 +140,11 @@ function extractBalancedJson<T>(text: string): T | undefined {
 			} else if (ch === "}") {
 				depth--;
 				if (depth === 0) {
-					const parsed = tryParseJson<T>(text.slice(start, i + 1));
-					if (parsed !== undefined) return parsed;
+					const parsed = tryParseJson(text.slice(start, i + 1));
+					if (parsed !== undefined) {
+						const accepted = validate(parsed);
+						if (accepted !== undefined) return accepted;
+					}
 					break;
 				}
 			}
