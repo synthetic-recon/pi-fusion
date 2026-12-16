@@ -12,7 +12,6 @@ import type {
 	FusionSetupState,
 	FooterDisplay,
 	PanelResponseDiagnostics,
-	PanelResult,
 	PanelToolUsage,
 	PanelUsage,
 	ResolvedDisplayState,
@@ -192,39 +191,6 @@ export function formatReport(details: FusionDetails): string {
 	}
 
 	return lines.join("\n");
-}
-
-/**
- * Thin compatibility delegate for existing callers that pass loose panel results.
- * Wave 2 rewires callers onto `formatReport(result.details)`.
- */
-export function formatResult(
-	analysis: FusionAnalysis | undefined,
-	responses: PanelResult[],
-	failed: PanelResult[],
-	details: FusionDetails,
-): string {
-	const merged: FusionDetails = {
-		...details,
-		analysis: details.analysis ?? analysis,
-		responses: details.responses?.length
-			? details.responses
-			: responses.map((r) => ({
-					model: r.model,
-					content: r.content,
-					...(r.tools ? { tools: r.tools } : {}),
-					...(r.diagnostics ? { diagnostics: r.diagnostics } : {}),
-				})),
-	};
-	if (details.failed_models === undefined && failed.length > 0) {
-		merged.failed_models = failed.map((f) => ({
-			model: f.model,
-			error: f.error ?? "unknown error",
-			...(f.tools ? { tools: f.tools } : {}),
-			...(f.diagnostics ? { diagnostics: f.diagnostics } : {}),
-		}));
-	}
-	return formatReport(merged);
 }
 
 export function modeLabel(mode: FusionMode): string {

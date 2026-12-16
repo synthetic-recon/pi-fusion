@@ -20,7 +20,7 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ExtensionToolContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import { TOOL_OUTPUT_MAX_BYTES } from "./config.ts";
-import { modelDisplay } from "./models.ts";
+import { modelDisplay } from "./selection.ts";
 import type { FusionToolDef } from "./tools.ts";
 import type {
 	FusionAnalysis,
@@ -157,21 +157,6 @@ export function buildSimpleStreamOptions(
 	if (reasoning) options.reasoning = reasoning;
 	if (cacheRetention !== undefined) options.cacheRetention = cacheRetention;
 	return options;
-}
-
-/**
- * Backwards-compatible wrapper around `buildSimpleStreamOptions`. Does not resolve auth:
- * `registry.streamSimple` owns request-time authentication.
- */
-export async function buildCompleteOptions(
-	_registry: ModelRegistry,
-	model: Model<Api>,
-	maxTokens: number,
-	temperature: number,
-	signal: AbortSignal | undefined,
-	reasoning?: ThinkingLevel,
-): Promise<ModelsSimpleStreamOptions> {
-	return buildSimpleStreamOptions(model, maxTokens, temperature, signal, reasoning);
 }
 
 export async function callModelText(

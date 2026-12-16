@@ -7,7 +7,6 @@ import {
 	formatAnalysis,
 	formatFooterStatus,
 	formatReport,
-	formatResult,
 	formatSetupNotification,
 	formatStatusSummary,
 	modeLabel,
@@ -280,25 +279,6 @@ test("formatReport defaults the error line when details.error is missing", () =>
 	const text = formatReport({ status: "error", responses: [] });
 	assertIncludes(text, "# Fusion Report (failed)", "failed header");
 	assertIncludes(text, "**Error:** Fusion failed.", "default error");
-});
-
-test("formatResult delegates to formatReport and preserves passed fields", () => {
-	const details: FusionDetails = {
-		status: "ok",
-		responses: [{ model: "a/m", content: "hello" }],
-		failed_models: [],
-		panel_models: ["a/m"],
-		judge_model: "a/j",
-	};
-	const result = formatResult(
-		undefined,
-		[{ model: "a/m", provider: "a", id: "m", content: "hello" }],
-		[{ model: "a/bad", provider: "a", id: "bad", content: "", error: "nope" }],
-		details,
-	);
-	assertIncludes(result, "a/m", "panel model");
-	assertIncludes(result, "a/j", "judge model");
-	assertIncludes(result, "hello", "response content");
 });
 
 test("modeLabel and showsFooterDetail are canonical", () => {

@@ -15,7 +15,6 @@ import {
 } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
 import {
-	buildCompleteOptions,
 	buildSimpleStreamOptions,
 	callModelText,
 	callModelWithTools,
@@ -186,20 +185,6 @@ test("buildSimpleStreamOptions carries request semantics and a fresh session id"
 	const cacheOff = buildSimpleStreamOptions(model, 2048, 0.3, undefined, "high", "none");
 	eq(cacheOff.cacheRetention, "none", "explicit cacheRetention is forwarded");
 	if (cacheOff.sessionId === options.sessionId) throw new Error("independent option builds must get fresh session ids");
-});
-
-test("buildCompleteOptions wrapper never resolves auth itself", async () => {
-	let asked = false;
-	const registry = {
-		async getApiKeyAndHeaders() {
-			asked = true;
-			return { ok: false, error: "no" };
-		},
-	} as unknown as ModelRegistry;
-	const options = await buildCompleteOptions(registry, fakeModel("openai", "m"), 512, 0.2, undefined, "high");
-	eq(asked, false, "wrapper does not call getApiKeyAndHeaders");
-	eq(options.temperature, 0.2, "temperature is preserved");
-	eq(options.reasoning, "high", "reasoning is preserved");
 });
 
 test("buildSimpleStreamOptions omits temperature for GitHub Copilot gpt-5.6-sol", () => {

@@ -18,7 +18,7 @@ import {
 	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { MAX_PANEL_MODELS_HARD_LIMIT, THINKING_LEVELS } from "./config.ts";
-import { modelDisplay } from "./models.ts";
+import { modelDisplay } from "./selection.ts";
 import { clampMaxToolCalls, isMutatingSelection } from "./tools.ts";
 import type {
 	Api,
