@@ -141,8 +141,10 @@ function resolvePanelAndJudge(
 	registry: ModelRegistry,
 	options: {
 		candidates: ResolveCandidate[];
-		/** Judge used by session/auto/current fallbacks (the legacy configured judge). */
+		/** Judge used by auto/current fallbacks (the legacy configured judge). */
 		autoJudge?: string;
+		/** Judge used when a session panel won but cleared its judge (may include defaultPanel judge). */
+		sessionFallbackJudge?: string;
 		configuredMaxPanel: number;
 		currentModel?: Model<Api>;
 		warnings: string[];
@@ -195,11 +197,14 @@ function resolvePanelAndJudge(
 	}
 
 	// A failed session or named candidate's judge never leaks into fallback:
-	// only the selected candidate can contribute a judge. Session and auto/current
-	// selection fall back to the legacy configured judge.
+	// only the selected candidate can contribute a judge. Session selection falls
+	// back through sessionFallbackJudge before the legacy configured judge, while
+	// auto/current selection uses only the legacy configured judge.
 	let selectedJudge: string | undefined;
 	if (selected) {
-		selectedJudge = selected.source === "session" ? selected.judge ?? options.autoJudge : selected.judge;
+		selectedJudge = selected.source === "session"
+			? selected.judge ?? options.sessionFallbackJudge ?? options.autoJudge
+			: selected.judge;
 	} else {
 		selectedJudge = options.autoJudge;
 	}
@@ -256,6 +261,7 @@ export function restoreSessionState(ctx: ExtensionContext): FusionSetupState | u
 			return {
 				selectedIds: new Set(data.selectedIds ?? []),
 				judgeId: data.judgeId,
+				profileName: typeof data.profileName === "string" ? data.profileName : undefined,
 				enabled: mode === "forced",
 				mode,
 				panelTools: data.panelTools,
@@ -267,6 +273,8 @@ export function restoreSessionState(ctx: ExtensionContext): FusionSetupState | u
 					: normalizeFooterDisplay(data.footerDisplay),
 				panelReasoning: data.panelReasoning,
 				judgeReasoning: data.judgeReasoning,
+				panelReasoningExplicit: typeof data.panelReasoningExplicit === "boolean" ? data.panelReasoningExplicit : undefined,
+				judgeReasoningExplicit: typeof data.judgeReasoningExplicit === "boolean" ? data.judgeReasoningExplicit : undefined,
 			};
 		}
 	}
@@ -278,6 +286,7 @@ export function persistSessionState(
 	state: {
 		selectedIds: Set<string>;
 		judgeId: string | undefined;
+		profileName?: string;
 		mode: FusionMode;
 		panelTools?: ToolMode;
 		panelToolsExplicit?: boolean;
@@ -286,11 +295,14 @@ export function persistSessionState(
 		footerDisplay?: FooterDisplay;
 		panelReasoning?: ThinkingLevel;
 		judgeReasoning?: ThinkingLevel;
+		panelReasoningExplicit?: boolean;
+		judgeReasoningExplicit?: boolean;
 	},
 ): void {
 	pi.appendEntry("fusion-state", {
 		selectedIds: Array.from(state.selectedIds),
 		judgeId: state.judgeId,
+		profileName: state.profileName,
 		enabled: state.mode === "forced",
 		mode: state.mode,
 		panelTools: state.panelTools,
@@ -300,6 +312,8 @@ export function persistSessionState(
 		footerDisplay: state.footerDisplay,
 		panelReasoning: state.panelReasoning,
 		judgeReasoning: state.judgeReasoning,
+		panelReasoningExplicit: state.panelReasoningExplicit,
+		judgeReasoningExplicit: state.judgeReasoningExplicit,
 		timestamp: Date.now(),
 	});
 }
@@ -313,9 +327,11 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 	const cfg = rawConfig ?? loadConfig(ctx.cwd, ctx.isProjectTrusted());
 	const effectiveResult = resolveEffectiveConfig(cfg);
 	const effectiveConfig = effectiveResult.ok ? effectiveResult.config : applyDefaults(cfg, {});
+	const configJudge = effectiveResult.ok ? effectiveResult.config.judge : undefined;
 	const configProfileName = effectiveResult.ok ? effectiveResult.profileName : undefined;
 	const configPanel = effectiveConfig.panel ?? [];
 	const hasSessionSnapshot = (session?.selectedIds.size ?? 0) > 0;
+	const currentModelId = ctx.model ? modelDisplay(ctx.model) : undefined;
 
 	let panelTools: ToolSelection | undefined;
 	if (session?.panelToolsExplicit && session.panelTools !== undefined) {
@@ -327,11 +343,13 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 	}
 
 	if (hasSessionSnapshot) {
+		const sessionPanel = Array.from(session!.selectedIds);
 		return {
 			mode: normalizeMode(session),
 			selectedIds: new Set(session!.selectedIds),
-			judgeId: session!.judgeId,
-			profileName: undefined,
+			// Mirror resolveFusionPlan's judge fallback chain so display and execution agree.
+			judgeId: session!.judgeId ?? configJudge ?? currentModelId ?? sessionPanel[0],
+			profileName: session!.profileName,
 			panelReasoning: session!.panelReasoning,
 			judgeReasoning: session!.judgeReasoning,
 			panelTools,
@@ -346,10 +364,14 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 	return {
 		mode: normalizeMode(session),
 		selectedIds: new Set(configPanel),
-		judgeId: effectiveConfig.judge,
+		judgeId: configJudge ?? currentModelId ?? configPanel[0],
 		profileName: configProfileName,
-		panelReasoning: effectiveConfig.panelReasoning,
-		judgeReasoning: effectiveConfig.judgeReasoning,
+		panelReasoning: session?.panelReasoningExplicit
+			? session.panelReasoning
+			: session?.panelReasoning ?? effectiveConfig.panelReasoning,
+		judgeReasoning: session?.judgeReasoningExplicit
+			? session.judgeReasoning
+			: session?.judgeReasoning ?? effectiveConfig.judgeReasoning,
 		panelTools,
 		maxToolCalls: session?.maxToolCalls ?? effectiveConfig.maxToolCalls,
 		toolsConsented: session?.toolsConsented ?? false,
@@ -388,15 +410,32 @@ export function buildSetupInitialState(
 		panelTools = typeof config.panelTools === "string" ? config.panelTools : "none";
 	}
 
+	const panelReasoning = hasSessionPanel
+		? sessionState!.panelReasoning
+		: sessionState?.panelReasoningExplicit
+			? sessionState.panelReasoning
+			: sessionState?.panelReasoning ?? setup?.panelReasoning;
+	const judgeReasoning = hasSessionPanel
+		? sessionState!.judgeReasoning
+		: sessionState?.judgeReasoningExplicit
+			? sessionState.judgeReasoning
+			: sessionState?.judgeReasoning ?? setup?.judgeReasoning;
+
 	return {
 		selectedIds: hasSessionPanel
 			? new Set(sessionState!.selectedIds)
 			: new Set(resolvedPanel.map((m) => m.display)),
 		judgeId: hasSessionPanel ? sessionState!.judgeId : (sessionState?.judgeId ?? resolvedJudge.display),
-		profileName: hasSessionPanel ? undefined : setup?.profileName,
+		profileName: hasSessionPanel ? sessionState!.profileName : setup?.profileName,
 		profiles: setup?.profiles,
-		panelReasoning: sessionState?.panelReasoning ?? setup?.panelReasoning,
-		judgeReasoning: sessionState?.judgeReasoning ?? setup?.judgeReasoning,
+		panelReasoning,
+		judgeReasoning,
+		panelReasoningExplicit: hasSessionPanel
+			? sessionState!.panelReasoningExplicit ?? true
+			: sessionState?.panelReasoningExplicit,
+		judgeReasoningExplicit: hasSessionPanel
+			? sessionState!.judgeReasoningExplicit ?? true
+			: sessionState?.judgeReasoningExplicit,
 		enabled: mode === "forced",
 		mode,
 		panelTools,
@@ -419,6 +458,14 @@ export function buildSessionOptions(ctx: ExtensionContext): FusionOptions {
 		judge_reasoning: session?.judgeReasoning,
 	};
 
+	const hasSessionPanel = (session?.selectedIds.size ?? 0) > 0;
+	if (hasSessionPanel || session?.panelReasoningExplicit) {
+		options.panel_reasoning_explicit = true;
+	}
+	if (hasSessionPanel || session?.judgeReasoningExplicit) {
+		options.judge_reasoning_explicit = true;
+	}
+
 	if (session?.panelToolsExplicit && session.panelTools !== undefined) {
 		options.panel_tools = session.panelTools;
 		options.panel_tools_explicit = true;
@@ -426,7 +473,7 @@ export function buildSessionOptions(ctx: ExtensionContext): FusionOptions {
 		options.panel_tools = session.panelTools;
 	}
 
-	if ((session?.selectedIds.size ?? 0) > 0) {
+	if (hasSessionPanel) {
 		options.analysis_models = Array.from(session!.selectedIds);
 		// Preserve an unset judge (undefined) so resolveFusionPlan can fall back
 		// through configJudge -> currentModel -> panel[0].
@@ -534,7 +581,11 @@ export async function resolveFusionPlan(
 	try {
 		const resolution = resolvePanelAndJudge(registry, {
 			candidates,
+			// Legacy/auto fallback never inherits a failed defaultPanel's judge. A session
+			// panel, however, won cleanly, so its cleared judge may inherit a usable
+			// defaultPanel judge before the legacy configured judge.
 			autoJudge: legacyConfig.judge,
+			sessionFallbackJudge: effective.config.judge ?? legacyConfig.judge,
 			configuredMaxPanel,
 			currentModel,
 			warnings: effective.warnings,
@@ -543,8 +594,18 @@ export async function resolveFusionPlan(
 			? effective.config
 			: legacyConfig;
 		const config: ResolvedFusionConfig = { ...baseConfig };
-		if (overrides.panel_tools_explicit && overrides.panel_tools !== undefined) {
-			config.panelTools = overrides.panel_tools;
+		// A session snapshot owns its reasoning choices, including an explicit "default"
+		// (undefined) that must clear config-level reasoning. Never apply this to an
+		// explicit --panel selection, whose named snapshot owns its reasoning.
+		if (!explicitProfile) {
+			const panelReasoningExplicit = overrides.panel_reasoning_explicit === true || resolution.source === "session";
+			const judgeReasoningExplicit = overrides.judge_reasoning_explicit === true || resolution.source === "session";
+			if (panelReasoningExplicit) {
+				config.panelReasoning = overrides.panel_reasoning;
+			}
+			if (judgeReasoningExplicit) {
+				config.judgeReasoning = overrides.judge_reasoning;
+			}
 		}
 		return { ok: true, config, resolution };
 	} catch (error) {

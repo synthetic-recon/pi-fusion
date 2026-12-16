@@ -351,7 +351,7 @@ test("formatFooterStatus full forced includes profile, reasoning, and non-mutati
 	);
 });
 
-test("formatFooterStatus marks mutating tools, clamps calls, and falls back to the first panel model", () => {
+test("formatFooterStatus marks mutating tools, clamps calls, and labels an unset judge auto", () => {
 	const text = formatFooterStatus(
 		displayState({
 			selectedIds: new Set(["first/model"]),
@@ -362,7 +362,7 @@ test("formatFooterStatus marks mutating tools, clamps calls, and falls back to t
 	);
 	eq(
 		text,
-		"Fusion forced • 1 panel • judge first/model • tools: all·100 ⚠",
+		"Fusion forced • 1 panel • judge auto • tools: all·100 ⚠",
 		"mutating warning marker, clamp, and auto judge",
 	);
 	const explicit = formatFooterStatus(
@@ -411,7 +411,7 @@ test("formatStatusSummary falls back to defaults and handles off/unconfigured st
 			footerDisplay: "compact",
 		}),
 	);
-	assertIncludes(text, "Judge: a/m1", "auto judge fallback");
+	assertIncludes(text, "Judge: auto", "auto judge fallback");
 	assertIncludes(text, "Panel reasoning: off", "missing panel reasoning");
 	assertIncludes(text, "Judge reasoning: off", "missing judge reasoning");
 	assertIncludes(text, "Tools: all (max 5, panel serialized)", "serialized tools line");
@@ -465,7 +465,7 @@ test("formatSetupNotification fixes unset judge to auto instead of undefined", (
 	);
 	eq(
 		text,
-		["Panel: a/m1, a/m2", "Judge: auto (first panel model)", "Panel reasoning: off", "Judge reasoning: off"].join("\n"),
+		["Panel: a/m1, a/m2", "Judge: auto", "Panel reasoning: off", "Judge reasoning: off"].join("\n"),
 		"unset judge is auto",
 	);
 	assertExcludes(text, "undefined", "no literal undefined");

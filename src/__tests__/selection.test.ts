@@ -59,11 +59,15 @@ function fusionEntry(data: Record<string, unknown>) {
 	return { type: "custom", customType: "fusion-state", data };
 }
 
-function sessionContext(branch: unknown[] = [], options: { cwd?: string; trusted?: boolean } = {}): ExtensionContext {
+function sessionContext(
+	branch: unknown[] = [],
+	options: { cwd?: string; trusted?: boolean; model?: Model<Api> } = {},
+): ExtensionContext {
 	return {
 		cwd: options.cwd ?? "/tmp/pi-fusion-selection-test",
 		isProjectTrusted: () => options.trusted ?? true,
 		sessionManager: { getBranch: () => branch },
+		...(options.model ? { model: options.model } : {}),
 	} as unknown as ExtensionContext;
 }
 
@@ -419,6 +423,7 @@ test("persistSessionState round-trips through restoreSessionState", () => {
 	persistSessionState(pi, {
 		selectedIds: new Set(["p1/m1", "p2/m2"]),
 		judgeId: "p3/judge",
+		profileName: "quality",
 		mode: "forced",
 		panelTools: "none",
 		panelToolsExplicit: true,
@@ -427,12 +432,15 @@ test("persistSessionState round-trips through restoreSessionState", () => {
 		footerDisplay: "compact",
 		panelReasoning: "high",
 		judgeReasoning: "low",
+		panelReasoningExplicit: true,
+		judgeReasoningExplicit: true,
 	});
 
 	eq(appendedType, "fusion-state", "custom entry type");
 	if (!appendedData) throw new Error("expected appended data");
 	eq(appendedData.selectedIds, ["p1/m1", "p2/m2"], "selected ids serialized");
 	eq(appendedData.judgeId, "p3/judge", "judge id serialized");
+	eq(appendedData.profileName, "quality", "profile name serialized");
 	eq(appendedData.enabled, true, "enabled derived from forced mode");
 	eq(appendedData.mode, "forced", "mode serialized");
 	eq(appendedData.panelTools, "none", "panel tools serialized");
@@ -442,12 +450,15 @@ test("persistSessionState round-trips through restoreSessionState", () => {
 	eq(appendedData.footerDisplay, "compact", "footer display serialized");
 	eq(appendedData.panelReasoning, "high", "panel reasoning serialized");
 	eq(appendedData.judgeReasoning, "low", "judge reasoning serialized");
+	eq(appendedData.panelReasoningExplicit, true, "panelReasoningExplicit serialized");
+	eq(appendedData.judgeReasoningExplicit, true, "judgeReasoningExplicit serialized");
 	eq(typeof appendedData.timestamp, "number", "timestamp serialized");
 
 	const restored = restoreSessionState(sessionContext([fusionEntry(appendedData)]));
 	if (!restored) throw new Error("expected restored state");
 	eq(Array.from(restored.selectedIds), ["p1/m1", "p2/m2"], "selected ids restored");
 	eq(restored.judgeId, "p3/judge", "judge id restored");
+	eq(restored.profileName, "quality", "profile name restored");
 	eq(restored.mode, "forced", "mode restored");
 	eq(restored.enabled, true, "enabled restored");
 	eq(restored.panelTools, "none", "panel tools restored");
@@ -457,6 +468,159 @@ test("persistSessionState round-trips through restoreSessionState", () => {
 	eq(restored.footerDisplay, "compact", "footer display restored");
 	eq(restored.panelReasoning, "high", "panel reasoning restored");
 	eq(restored.judgeReasoning, "low", "judge reasoning restored");
+	eq(restored.panelReasoningExplicit, true, "panelReasoningExplicit restored");
+	eq(restored.judgeReasoningExplicit, true, "judgeReasoningExplicit restored");
+});
+
+test("profileName round-trips through persist, restore, display, and setup state", () => {
+	let appendedData: Record<string, unknown> | undefined;
+	const pi = {
+		appendEntry(_type: string, data: Record<string, unknown>) {
+			appendedData = data;
+		},
+	} as unknown as ExtensionAPI;
+
+	persistSessionState(pi, {
+		selectedIds: new Set(["p1/m1"]),
+		judgeId: "p1/judge",
+		profileName: "quality",
+		mode: "available",
+		panelReasoningExplicit: true,
+		judgeReasoningExplicit: true,
+	});
+	if (!appendedData) throw new Error("expected appended data");
+	const branch = [fusionEntry(appendedData)];
+
+	const restored = restoreSessionState(sessionContext(branch));
+	eq(restored?.profileName, "quality", "profile name restored");
+
+	const display = resolveDisplayState(sessionContext(branch), {
+		defaultPanel: "other",
+		panels: { other: { models: ["cfg/a"], judge: "cfg/judge" } },
+	});
+	eq(display.profileName, "quality", "display preserves session profile name");
+
+	const setup = buildSetupInitialState(
+		sessionContext(branch),
+		[{ display: "p1/m1" }],
+		{ display: "p1/judge" },
+		{},
+		{ profileName: "other" },
+	);
+	eq(setup.profileName, "quality", "setup preserves session profile name");
+});
+
+test("session snapshot clearing reasoning overrides config reasoning in display, setup, and plan", async () => {
+	const branch = [fusionEntry({ selectedIds: ["s/panel"], mode: "available" })];
+	const ctx = sessionContext(branch);
+	const rawConfig = {
+		panel: ["cfg/a"],
+		judge: "cfg/judge",
+		panelReasoning: "high" as const,
+		judgeReasoning: "medium" as const,
+	};
+
+	const display = resolveDisplayState(ctx, rawConfig);
+	eq(display.panelReasoning, undefined, "display shows session clearing panel reasoning");
+	eq(display.judgeReasoning, undefined, "display shows session clearing judge reasoning");
+
+	const setup = buildSetupInitialState(
+		ctx,
+		[{ display: "s/panel" }],
+		{ display: "cfg/judge" },
+		rawConfig,
+		{ profileName: "quality", panelReasoning: "high", judgeReasoning: "medium" },
+	);
+	eq(setup.panelReasoning, undefined, "setup does not resurrect config panel reasoning");
+	eq(setup.judgeReasoning, undefined, "setup does not resurrect config judge reasoning");
+	eq(setup.profileName, undefined, "setup clears profile name for a session snapshot");
+
+	const options = buildSessionOptions(ctx);
+	eq(options.panel_reasoning_explicit, true, "session panel reasoning marked explicit");
+	eq(options.judge_reasoning_explicit, true, "session judge reasoning marked explicit");
+
+	const models = [fakeModel("s", "panel"), fakeModel("cfg", "judge")];
+	const plan = expectOk(await resolveFusionPlan(rawConfig, fakeRegistry(models), undefined, options));
+	eq(plan.resolution.source, "session", "session source selected");
+	eq(plan.config.panelReasoning, undefined, "plan clears config panel reasoning");
+	eq(plan.config.judgeReasoning, undefined, "plan clears config judge reasoning");
+});
+
+test("cleared session judge resolves identically in display and plan across the fallback chain", async () => {
+	const sessionPanel = fakeModel("session", "panel");
+	const defaultPanelModel = fakeModel("default", "panel");
+	const defaultJudge = fakeModel("default", "judge");
+	const configJudge = fakeModel("config", "judge");
+	const current = fakeModel("current", "model");
+	const models = [sessionPanel, defaultPanelModel, defaultJudge, configJudge, current];
+	const registry = fakeRegistry(models);
+	const branch = [fusionEntry({ selectedIds: ["session/panel"], mode: "available" })];
+	const ctxNoModel = sessionContext(branch);
+	const ctxCurrent = sessionContext(branch, { model: current });
+
+	const defaultConfig = {
+		defaultPanel: "quality",
+		panels: {
+			quality: { models: ["default/panel"], judge: "default/judge" },
+		},
+	};
+	const displayDefault = resolveDisplayState(ctxNoModel, defaultConfig);
+	const planDefault = expectOk(
+		await resolveFusionPlan(defaultConfig, registry, undefined, buildSessionOptions(ctxNoModel)),
+	);
+	eq(displayDefault.judgeId, "default/judge", "display inherits defaultPanel judge");
+	eq(modelDisplay(planDefault.resolution.judge), "default/judge", "plan inherits defaultPanel judge");
+
+	const topJudgeConfig = { panel: ["default/panel"], judge: "config/judge" };
+	const displayTopJudge = resolveDisplayState(ctxNoModel, topJudgeConfig);
+	const planTopJudge = expectOk(
+		await resolveFusionPlan(topJudgeConfig, registry, undefined, buildSessionOptions(ctxNoModel)),
+	);
+	eq(displayTopJudge.judgeId, "config/judge", "display falls back to top-level config judge");
+	eq(modelDisplay(planTopJudge.resolution.judge), "config/judge", "plan falls back to top-level config judge");
+
+	const displayCurrent = resolveDisplayState(ctxCurrent, {});
+	const planCurrent = expectOk(
+		await resolveFusionPlan({}, registry, current, buildSessionOptions(ctxCurrent)),
+	);
+	eq(displayCurrent.judgeId, "current/model", "display falls back to current model");
+	eq(modelDisplay(planCurrent.resolution.judge), "current/model", "plan falls back to current model");
+
+	const displayPanel = resolveDisplayState(ctxNoModel, {});
+	const planPanel = expectOk(
+		await resolveFusionPlan({}, registry, undefined, buildSessionOptions(ctxNoModel)),
+	);
+	eq(displayPanel.judgeId, "session/panel", "display falls back to panel[0]");
+	eq(modelDisplay(planPanel.resolution.judge), "session/panel", "plan falls back to panel[0]");
+});
+
+test("zero-auth defaultPanel judge never leaks into auto fallback", async () => {
+	const locked = fakeModel("named", "locked");
+	const namedJudge = fakeModel("named", "judge");
+	const autoOne = fakeModel("auto", "one");
+	const autoTwo = fakeModel("auto", "two");
+	const registry = fakeRegistry([locked, namedJudge, autoOne, autoTwo], {
+		authed: (model) => model.id !== "locked",
+		available: [autoOne, autoTwo],
+	});
+	const result = expectOk(
+		await resolveFusionPlan(
+			{
+				defaultPanel: "quality",
+				panels: {
+					quality: {
+						models: ["named/locked"],
+						judge: "named/judge",
+					},
+				},
+			},
+			registry,
+			undefined,
+			{},
+		),
+	);
+	eq(result.resolution.source, "auto", "auto fallback after zero-auth default");
+	eq(modelDisplay(result.resolution.judge), "auto/one", "failed defaultPanel judge does not leak into auto fallback");
 });
 
 test("restoreSessionState scans backwards and ignores unrelated custom entries", () => {

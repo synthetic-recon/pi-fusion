@@ -53,6 +53,10 @@ export function applySetupProfile(state: FusionSetupState, profileName: string):
 	state.judgeId = profile.judgeId;
 	state.panelReasoning = profile.panelReasoning;
 	state.judgeReasoning = profile.judgeReasoning;
+	// A saved profile snapshot owns its reasoning choices; record them as explicit
+	// so opening /fusion-setup later does not resurrect config-level reasoning.
+	state.panelReasoningExplicit = true;
+	state.judgeReasoningExplicit = true;
 	state.profileName = profileName;
 }
 
@@ -105,6 +109,7 @@ export function toggleJudgeSelection(judgeId: string | undefined, id: string): s
  * breaking the picker. See docs/pi-api-notes.md. Caller restores the cursor via setSelectedIndex.
  */
 function setSelectListItems(list: SelectList, items: SelectItem[]): void {
+	// pi gap: pi-tui has no public SelectList.setItems(); writes the private item arrays behind a loud guard. See docs/pi-api-notes.md.
 	const internal = list as unknown as { items?: unknown; filteredItems?: unknown };
 	if (!Array.isArray(internal.items) || !Array.isArray(internal.filteredItems)) {
 		throw new Error("pi-tui SelectList internals changed; it now needs a public setItems() (see docs/pi-api-notes.md)");
@@ -135,6 +140,8 @@ export function cloneSetupState(initial: FusionSetupState): FusionSetupState {
 		profiles: initial.profiles,
 		panelReasoning: initial.panelReasoning,
 		judgeReasoning: initial.judgeReasoning,
+		panelReasoningExplicit: initial.panelReasoningExplicit,
+		judgeReasoningExplicit: initial.judgeReasoningExplicit,
 		enabled: initial.enabled ?? false,
 		mode: initial.mode,
 		panelTools: initial.panelTools ?? "none",
@@ -154,6 +161,8 @@ export function snapshotSetupState(state: FusionSetupState): FusionSetupState {
 		profiles: state.profiles,
 		panelReasoning: state.panelReasoning,
 		judgeReasoning: state.judgeReasoning,
+		panelReasoningExplicit: state.panelReasoningExplicit,
+		judgeReasoningExplicit: state.judgeReasoningExplicit,
 		enabled: state.enabled,
 		mode: state.mode,
 		panelTools: state.panelTools,
@@ -223,6 +232,7 @@ export async function selectFusionSetup(
 			get: () => state.panelReasoning ?? "default",
 			set: (value) => {
 				state.panelReasoning = value === "default" ? undefined : value as ThinkingLevel;
+				state.panelReasoningExplicit = true;
 				markSetupCustom(state);
 			},
 			note: () => "reasoning effort copied into this session snapshot",
@@ -233,6 +243,7 @@ export async function selectFusionSetup(
 			get: () => state.judgeReasoning ?? "default",
 			set: (value) => {
 				state.judgeReasoning = value === "default" ? undefined : value as ThinkingLevel;
+				state.judgeReasoningExplicit = true;
 				markSetupCustom(state);
 			},
 			note: () => "judge reasoning effort copied into this session snapshot",
@@ -340,7 +351,7 @@ export async function selectFusionSetup(
 		}
 		function judgeSummary(): string {
 			const judge = state.judgeId ? (nameById.get(state.judgeId) ?? state.judgeId) : undefined;
-			return dim("Judge: ") + (judge ?? dim("auto (first panel model)"));
+			return dim("Judge: ") + (judge ?? dim("auto"));
 		}
 
 		function configRowText(i: number): string {

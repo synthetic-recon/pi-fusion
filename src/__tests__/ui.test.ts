@@ -81,10 +81,29 @@ test("applySetupProfile copies a frozen model, judge, and reasoning snapshot", (
 	eq(state.judgeId, "openai/gpt-5.5", "judge copied");
 	eq(state.panelReasoning, "high", "panel reasoning copied");
 	eq(state.judgeReasoning, "xhigh", "judge reasoning copied");
+	eq(state.panelReasoningExplicit, true, "profile panel reasoning marked explicit");
+	eq(state.judgeReasoningExplicit, true, "profile judge reasoning marked explicit");
 	eq(state.profileName, "quality", "profile provenance set");
 
 	state.profiles!.quality.selectedIds.push("later/config-edit");
 	eq([...state.selectedIds], ["openai/gpt-5.5", "anthropic/claude-sonnet-5"], "snapshot is frozen");
+});
+
+test("applySetupProfile marks default reasoning explicit so config reasoning is cleared", () => {
+	const state: FusionSetupState = {
+		selectedIds: new Set(["legacy/model"]),
+		judgeId: undefined,
+		panelReasoning: "high",
+		judgeReasoning: "high",
+		profiles: {
+			fast: { selectedIds: ["fast/model"], judgeId: undefined },
+		},
+	};
+	applySetupProfile(state, "fast");
+	eq(state.panelReasoning, undefined, "profile default panel reasoning copied");
+	eq(state.judgeReasoning, undefined, "profile default judge reasoning copied");
+	eq(state.panelReasoningExplicit, true, "default panel reasoning is an explicit ownership choice");
+	eq(state.judgeReasoningExplicit, true, "default judge reasoning is an explicit ownership choice");
 });
 
 test("profile-owned edits mark setup custom while unrelated config can retain provenance", () => {
@@ -97,7 +116,7 @@ test("profile-owned edits mark setup custom while unrelated config can retain pr
 	eq(state.profileName, undefined, "profile-owned edit clears provenance");
 });
 
-test("cloneSetupState and snapshotSetupState preserve mode and panelToolsExplicit", () => {
+test("cloneSetupState and snapshotSetupState preserve mode, explicit tools, and explicit reasoning", () => {
 	const initial: FusionSetupState = {
 		selectedIds: new Set(["a/m"]),
 		judgeId: "a/m",
@@ -105,15 +124,23 @@ test("cloneSetupState and snapshotSetupState preserve mode and panelToolsExplici
 		mode: "off",
 		panelTools: "readonly",
 		panelToolsExplicit: true,
+		panelReasoning: "high",
+		judgeReasoning: undefined,
+		panelReasoningExplicit: true,
+		judgeReasoningExplicit: true,
 	};
 	const cloned = cloneSetupState(initial);
 	eq(cloned.mode, "off", "mode off survives cloning");
 	eq(cloned.panelToolsExplicit, true, "panelToolsExplicit survives cloning");
 	eq(cloned.panelTools, "readonly", "panelTools survives cloning");
+	eq(cloned.panelReasoningExplicit, true, "panelReasoningExplicit survives cloning");
+	eq(cloned.judgeReasoningExplicit, true, "judgeReasoningExplicit survives cloning");
 
 	const saved = snapshotSetupState(cloned);
 	eq(saved.mode, "off", "mode off survives save");
 	eq(saved.panelToolsExplicit, true, "panelToolsExplicit survives save");
+	eq(saved.panelReasoningExplicit, true, "panelReasoningExplicit survives save");
+	eq(saved.judgeReasoningExplicit, true, "judgeReasoningExplicit survives save");
 });
 
 test("changing Panel tools marks the choice explicit (including none)", () => {

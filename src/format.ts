@@ -231,7 +231,7 @@ export function formatFooterStatus(
 	parts.push(`${panel.length} panel`);
 	if (state.panelReasoning) parts.push(`panel reasoning ${state.panelReasoning}`);
 	if (state.judgeReasoning) parts.push(`judge reasoning ${state.judgeReasoning}`);
-	parts.push(`judge ${state.judgeId ?? panel[0]}`);
+	parts.push(`judge ${state.judgeId ?? "auto"}`);
 	if (state.panelTools && state.panelTools !== "none") {
 		parts.push(
 			`tools: ${selectionLabel(state.panelTools)}·${clampMaxToolCalls(state.maxToolCalls)}${isMutatingSelection(state.panelTools) ? " ⚠" : ""}`,
@@ -259,7 +259,7 @@ export function formatStatusSummary(state: ResolvedDisplayState): string {
 	lines.push(`Mode: ${state.mode}`);
 	if (state.profileName) lines.push(`Named panel: ${state.profileName}`);
 	lines.push(`Panel: ${panel.join(", ")}${state.fromConfig ? "  (from fusion.json)" : ""}`);
-	lines.push(`Judge: ${state.judgeId ?? panel[0]}`);
+	lines.push(`Judge: ${state.judgeId ?? "auto"}`);
 	lines.push(`Panel reasoning: ${state.panelReasoning ?? "off"}`);
 	lines.push(`Judge reasoning: ${state.judgeReasoning ?? "off"}`);
 	lines.push(formatToolsStatusLine(state));
@@ -276,7 +276,7 @@ export function formatSetupNotification(state: FusionSetupState, warnings: strin
 	const panelNames = Array.from(state.selectedIds).join(", ");
 	const lines: string[] = [
 		`Panel: ${panelNames}`,
-		`Judge: ${state.judgeId ?? "auto (first panel model)"}`,
+		`Judge: ${state.judgeId ?? "auto"}`,
 	];
 	if (state.profileName) lines.push(`Named panel: ${state.profileName}`);
 	lines.push(`Panel reasoning: ${state.panelReasoning ?? "off"}`);

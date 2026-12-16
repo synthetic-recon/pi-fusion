@@ -97,6 +97,8 @@ export interface FusionSetupProfile {
 export interface FusionSessionData {
 	selectedIds?: string[];
 	judgeId?: string;
+	/** Named profile provenance retained with a saved session snapshot. */
+	profileName?: string;
 	enabled?: boolean;
 	mode?: FusionMode;
 	panelTools?: ToolMode;
@@ -107,6 +109,10 @@ export interface FusionSessionData {
 	footerDisplay?: FooterDisplay;
 	panelReasoning?: ThinkingLevel;
 	judgeReasoning?: ThinkingLevel;
+	/** True when the user explicitly chose a panel reasoning level (including "default"). */
+	panelReasoningExplicit?: boolean;
+	/** True when the user explicitly chose a judge reasoning level (including "default"). */
+	judgeReasoningExplicit?: boolean;
 	timestamp?: number;
 }
 
@@ -120,6 +126,10 @@ export interface FusionSetupState {
 	profiles?: Record<string, FusionSetupProfile>;
 	panelReasoning?: ThinkingLevel;
 	judgeReasoning?: ThinkingLevel;
+	/** True when the session explicitly chose a panel reasoning level (including "default"). */
+	panelReasoningExplicit?: boolean;
+	/** True when the session explicitly chose a judge reasoning level (including "default"). */
+	judgeReasoningExplicit?: boolean;
 	/** Legacy boolean: true => forced, false/undefined => available. */
 	enabled?: boolean;
 	mode?: FusionMode;
@@ -190,6 +200,10 @@ export interface FusionOptions {
 	/** Internal session/config reasoning snapshots. Never exposed on the registered tool schema. */
 	panel_reasoning?: ThinkingLevel;
 	judge_reasoning?: ThinkingLevel;
+	/** True when panel_reasoning (including undefined -> default/off) is an explicit session override. */
+	panel_reasoning_explicit?: boolean;
+	/** True when judge_reasoning (including undefined -> default/off) is an explicit session override. */
+	judge_reasoning_explicit?: boolean;
 	/** Internal/context-expanded text built by the extension from session history. */
 	context_text?: string;
 }
