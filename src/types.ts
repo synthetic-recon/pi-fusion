@@ -2,14 +2,15 @@
  * Shared types for pi-fusion.
  */
 
-import type { Api, Model, StopReason, ThinkingLevel } from "@earendil-works/pi-ai";
+import type { Api, Model, StopReason, ThinkingLevel, Usage } from "@earendil-works/pi-ai";
 
-export type { Api, Model, StopReason, ThinkingLevel };
+export type { Api, Model, StopReason, ThinkingLevel, Usage };
 
 /** Named panel tool bundles, or an explicit list of tool names. */
 export type ToolMode = "none" | "readonly" | "all";
 export type ToolSelection = ToolMode | string[];
 export type FooterDisplay = "off" | "compact" | "full";
+export type FusionMode = "available" | "forced" | "off";
 
 /** A reusable user-owned panel configuration. Global runtime knobs remain shared. */
 export interface NamedPanelConfig {
@@ -72,6 +73,8 @@ export type EffectiveConfigResult =
 	| {
 		ok: true;
 		config: ResolvedFusionConfig;
+		/** Legacy fallback config when `source === "default"`, normalized in the same pass. */
+		legacyConfig?: ResolvedFusionConfig;
 		profileName?: string;
 		source: ConfigSelectionSource;
 		warnings: string[];
@@ -82,6 +85,72 @@ export type EffectiveConfigResult =
 		warnings: string[];
 	};
 
+/** Snapshot of an authed named panel exposed to `/fusion-setup`. */
+export interface FusionSetupProfile {
+	selectedIds: string[];
+	judgeId: string | undefined;
+	panelReasoning?: ThinkingLevel;
+	judgeReasoning?: ThinkingLevel;
+}
+
+/** Persisted payload stored in `fusion-state` custom session entries. */
+export interface FusionSessionData {
+	selectedIds?: string[];
+	judgeId?: string;
+	enabled?: boolean;
+	mode?: FusionMode;
+	panelTools?: ToolMode;
+	/** True when the user explicitly saved a tool mode (including "none") in /fusion-setup. */
+	panelToolsExplicit?: boolean;
+	maxToolCalls?: number;
+	toolsConsented?: boolean;
+	footerDisplay?: FooterDisplay;
+	panelReasoning?: ThinkingLevel;
+	judgeReasoning?: ThinkingLevel;
+	timestamp?: number;
+}
+
+/** In-memory state shared by session persistence, setup UI, and status formatting. */
+export interface FusionSetupState {
+	selectedIds: Set<string>;
+	judgeId: string | undefined;
+	/** Source named panel while profile-owned values still match its snapshot. */
+	profileName?: string;
+	/** Authed named-panel snapshots available to the setup picker. */
+	profiles?: Record<string, FusionSetupProfile>;
+	panelReasoning?: ThinkingLevel;
+	judgeReasoning?: ThinkingLevel;
+	/** Legacy boolean: true => forced, false/undefined => available. */
+	enabled?: boolean;
+	mode?: FusionMode;
+	/** Panel tool mode for this session ("none" | "readonly" | "all"). */
+	panelTools?: ToolMode;
+	/** True when the session explicitly overrides config panelTools (including setting "none"). */
+	panelToolsExplicit?: boolean;
+	/** Max tool-call steps per panel model (1–100). */
+	maxToolCalls?: number;
+	/** Whether the user consented to mutating panel tools this session. */
+	toolsConsented?: boolean;
+	/** Fusion status verbosity for this session. */
+	footerDisplay?: FooterDisplay;
+}
+
+/** Canonical display state resolved once from session + config for footer, status, and toasts. */
+export interface ResolvedDisplayState {
+	mode: FusionMode;
+	selectedIds: Set<string>;
+	judgeId: string | undefined;
+	profileName?: string;
+	panelReasoning?: ThinkingLevel;
+	judgeReasoning?: ThinkingLevel;
+	panelTools?: ToolSelection;
+	maxToolCalls: number;
+	toolsConsented: boolean;
+	footerDisplay: FooterDisplay;
+	fromConfig: boolean;
+	hasSessionSnapshot: boolean;
+}
+
 export interface PanelResult {
 	model: string;
 	provider: string;
@@ -90,6 +159,8 @@ export interface PanelResult {
 	error?: string;
 	tools?: PanelToolUsage;
 	diagnostics?: PanelResponseDiagnostics;
+	/** Full provider Usage (including cost) for session cost rollup; excluded from serialized details. */
+	rawUsage?: Usage;
 }
 
 export interface FusionAnalysis {
@@ -112,6 +183,8 @@ export interface FusionOptions {
 	temperature?: number;
 	/** Per-call panel tool mode (enum only; the explicit-list form is config-file only). */
 	panel_tools?: ToolMode;
+	/** True when panel_tools (including "none") is an explicit session override. */
+	panel_tools_explicit?: boolean;
 	/** Per-call max tool-call steps per panel model (1–100). */
 	max_tool_calls?: number;
 	/** Internal session/config reasoning snapshots. Never exposed on the registered tool schema. */
@@ -143,8 +216,8 @@ export interface PanelUsage {
 }
 
 /**
- * Completion metadata for one panel call, kept for successes AND empty responses so a
- * blank answer can still be diagnosed. Holds no text or reasoning content.
+ * Completion metadata for one panel or judge call, kept for successes AND empty responses so a
+ * blank or truncated answer can still be diagnosed. Holds no text or reasoning content.
  */
 export interface PanelResponseDiagnostics {
 	/** Exact `AssistantMessage.stopReason` reported by the provider (e.g. "stop", "length"). */
@@ -158,6 +231,10 @@ export interface PanelResponseDiagnostics {
 export interface FusionResult {
 	content: Array<{ type: "text"; text: string }>;
 	details: FusionDetails;
+	/** Aggregated token + cost usage across all panel and judge calls for Pi session accounting. */
+	usage?: Usage;
+	/** True on hard failure so Pi marks the tool call as failed while preserving `details`. */
+	isError?: boolean;
 }
 
 export interface FusionDetails {
@@ -174,6 +251,8 @@ export interface FusionDetails {
 	panel_reasoning?: { requested: ThinkingLevel; effective: Record<string, ThinkingLevel | null> };
 	/** Requested judge effort and the actual effort sent (`null` when omitted). */
 	judge_reasoning?: { requested: ThinkingLevel; effective: ThinkingLevel | null };
+	/** Numeric-only diagnostics for the final judge completion attempt, when judge ran. */
+	judge_diagnostics?: PanelResponseDiagnostics;
 	/** Resolved panel tool mode + cap, when tools were enabled. */
 	panel_tools?: { mode: string; max_tool_calls: number; serialized: boolean };
 	/** Non-fatal warnings (unauthed models, tool downgrades, etc.). */
