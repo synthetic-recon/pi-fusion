@@ -1,30 +1,57 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { test, eq, fakeModel, withEmptyAgentDir } from "./_harness.ts";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
+import {
+	createFakeExtensionHost,
+	createFakeRegistry,
+	createFakeUsage,
+	eq,
+	fakeModel,
+	test,
+	withEmptyAgentDir,
+} from "./_harness.ts";
 import registerFusionExtension, {
 	activatePendingPanel,
 	armPendingPanel,
-	buildInitialState,
 	clearPendingPanel,
 	consumePendingPanel,
-	fusionFooterText,
-	normalizeFooterDisplay,
 	parsePanelCommand,
 } from "../index.ts";
-import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { PendingPanelSelection } from "../index.ts";
+import type { Api, Model, StopReason } from "../types.ts";
 
-test("normalizeFooterDisplay accepts known footer modes", () => {
-	eq(normalizeFooterDisplay("full"), "full", "full is accepted");
-	eq(normalizeFooterDisplay("compact"), "compact", "compact is accepted");
-	eq(normalizeFooterDisplay("off"), "off", "off is accepted");
-});
+async function withProjectConfig(
+	config: unknown,
+	fn: (cwd: string) => Promise<void> | void,
+): Promise<void> {
+	const cwd = mkdtempSync(join(tmpdir(), "pi-fusion-index-"));
+	mkdirSync(join(cwd, ".pi"), { recursive: true });
+	writeFileSync(join(cwd, ".pi", "fusion.json"), JSON.stringify(config));
+	try {
+		await withEmptyAgentDir(() => fn(cwd));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
+}
 
-test("normalizeFooterDisplay falls back to full", () => {
-	eq(normalizeFooterDisplay(undefined), "full", "missing footer display falls back");
-	eq(normalizeFooterDisplay("bad"), "full", "invalid footer display falls back");
-});
+function assistantMessage(
+	model: Model<Api>,
+	text: string,
+	stopReason: StopReason = "stop",
+	usage = createFakeUsage(),
+): AssistantMessage {
+	return {
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage,
+		stopReason,
+		timestamp: Date.now(),
+	};
+}
 
 test("parsePanelCommand consumes only a leading panel option and preserves prompt text", () => {
 	eq(
@@ -33,14 +60,24 @@ test("parsePanelCommand consumes only a leading panel option and preserves promp
 		"leading option parsed",
 	);
 	eq(
-		parsePanelCommand("--panel fast  preserve leading prompt space"),
-		{ ok: true, panelName: "fast", prompt: " preserve leading prompt space" },
-		"only one separator is consumed",
+		parsePanelCommand("  --panel   fast    explain  with   spaces"),
+		{ ok: true, panelName: "fast", prompt: "explain  with   spaces" },
+		"leading whitespace and extra separators are skipped",
+	);
+	eq(
+		parsePanelCommand("--panel fast  preserve trailing   spaces"),
+		{ ok: true, panelName: "fast", prompt: "preserve trailing   spaces" },
+		"all whitespace between the panel name and prompt is skipped",
 	);
 	eq(
 		parsePanelCommand("explain --panel fast as text"),
 		{ ok: true, prompt: "explain --panel fast as text" },
 		"non-leading option remains prompt text",
+	);
+	eq(
+		parsePanelCommand("--panelfoo bar"),
+		{ ok: true, prompt: "--panelfoo bar" },
+		"non-panel prefix stays prompt text",
 	);
 });
 
@@ -53,18 +90,14 @@ test("parsePanelCommand rejects missing panel names and prompts", () => {
 	if (!missingPrompt.error.includes("prompt")) throw new Error(`unexpected error: ${missingPrompt.error}`);
 });
 
-test("fusion tool schema exposes only prompt and context controls", () => {
-	let parameters: unknown;
-	registerFusionExtension({
-		registerTool(tool: { parameters: unknown }) {
-			parameters = tool.parameters;
-		},
-		registerCommand() {},
-		on() {},
-		getThinkingLevel: () => "off",
-	} as never);
+test("fusion tool registers model-only exposure and exposes only prompt and context controls", () => {
+	const host = createFakeExtensionHost();
+	registerFusionExtension(host.pi);
+	const tool = host.tools.get("fusion");
+	if (!tool) throw new Error("expected fusion tool to be registered");
+	eq(tool.exposure, "model-only", "fusion tool uses model-only exposure");
 
-	const properties = (parameters as { properties?: Record<string, unknown> } | undefined)?.properties;
+	const properties = (tool.parameters as { properties?: Record<string, unknown> }).properties;
 	if (!properties) throw new Error("expected fusion tool parameters");
 	eq(
 		Object.keys(properties),
@@ -74,102 +107,358 @@ test("fusion tool schema exposes only prompt and context controls", () => {
 });
 
 test("/fusion on uses fusion.json / defaultPanel when session has no selectedIds", async () => {
-	const cwd = mkdtempSync(join(tmpdir(), "pi-fusion-on-"));
-	mkdirSync(join(cwd, ".pi"));
-	writeFileSync(join(cwd, ".pi", "fusion.json"), JSON.stringify({
-		defaultPanel: "quality",
-		panels: {
-			quality: {
-				models: ["openai/gpt-4.1", "anthropic/claude-sonnet-4-5"],
-				judge: "anthropic/claude-opus-4-5",
+	await withProjectConfig(
+		{
+			defaultPanel: "quality",
+			panels: {
+				quality: {
+					models: ["openai/gpt-4.1", "anthropic/claude-sonnet-4-5"],
+					judge: "anthropic/claude-opus-4-5",
+				},
 			},
 		},
-	}));
-
-	const commands = new Map<string, { handler: (args: string, ctx: unknown) => Promise<void> }>();
-	let persisted: { selectedIds?: string[]; mode?: string; judgeId?: string } | undefined;
-	registerFusionExtension({
-		registerTool() {},
-		registerCommand(name: string, spec: { handler: (args: string, ctx: unknown) => Promise<void> }) {
-			commands.set(name, spec);
+		async (cwd) => {
+			const host = createFakeExtensionHost({ cwd });
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion")?.handler;
+			if (!handler) throw new Error("expected /fusion command");
+			await handler("on", host.ctx);
+			if (host.notifications.some((note) => note.text.includes("No fusion setup"))) {
+				throw new Error(`forced mode rejected config panel: ${host.notifications.map((n) => n.text).join(" | ")}`);
+			}
+			const fusionEntries = host.entries.filter((entry) => entry.customType === "fusion-state");
+			const persisted = fusionEntries[fusionEntries.length - 1]?.data as
+				| { selectedIds?: string[]; mode?: string }
+				| undefined;
+			eq(persisted?.mode, "forced", "persisted forced mode");
+			eq(persisted?.selectedIds, [], "config stays the panel source until /fusion-setup");
+			if (!host.notifications.some((note) => note.text.includes("Fusion forced") && note.text.includes("2 panel"))) {
+				throw new Error(`expected forced footer from defaultPanel: ${host.notifications.map((n) => n.text).join(" | ")}`);
+			}
 		},
-		on() {},
-		appendEntry(_type: string, data: { selectedIds?: string[]; mode?: string; judgeId?: string }) {
-			persisted = data;
-		},
-		getThinkingLevel: () => "off",
-	} as never);
+	);
+});
 
-	const logs: string[] = [];
-	const orig = console.log;
-	console.log = (msg?: unknown) => {
-		logs.push(String(msg ?? ""));
-	};
-	try {
-		const handler = commands.get("fusion")?.handler;
-		if (!handler) throw new Error("expected /fusion command");
-		await handler("on", {
-			cwd,
-			isProjectTrusted: () => true,
-			mode: "print",
-			sessionManager: { getBranch: () => [] },
-			ui: { notify() {}, setStatus() {} },
-		});
-		if (logs.some((line) => line.includes("No fusion setup"))) {
-			throw new Error(`forced mode rejected config panel: ${logs.join(" | ")}`);
-		}
-		eq(persisted?.mode, "forced", "persisted forced mode");
-		eq(persisted?.selectedIds, [], "config stays the panel source until /fusion-setup");
-		if (!logs.some((line) => line.includes("Fusion forced") && line.includes("2 panel"))) {
-			throw new Error(`expected forced footer from defaultPanel: ${logs.join(" | ")}`);
-		}
-	} finally {
-		console.log = orig;
-		rmSync(cwd, { recursive: true, force: true });
-	}
+test("/fusion on toast matches the exact footer status (Bug #4)", async () => {
+	await withProjectConfig(
+		{
+			defaultPanel: "quality",
+			panels: {
+				quality: {
+					models: ["test/a", "test/b"],
+					judge: "test/judge",
+					panelReasoning: "high",
+					judgeReasoning: "xhigh",
+				},
+			},
+			panelTools: "readonly",
+			maxToolCalls: 7,
+			footerDisplay: "full",
+		},
+		async (cwd) => {
+			const host = createFakeExtensionHost({ cwd });
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion")?.handler;
+			if (!handler) throw new Error("expected /fusion command");
+			await handler("on", host.ctx);
+
+			const expected =
+				"Fusion forced • named panel quality • 2 panel • panel reasoning high • judge reasoning xhigh • judge test/judge • tools: readonly·7";
+			eq(host.statuses.at(-1), { key: "fusion", text: expected }, "footer status matches canonical display");
+			eq(host.notifications.at(-1)?.text, expected, "toast uses the exact same footer status");
+			eq(host.notifications.at(-1)?.level, "info", "toast level is info");
+		},
+	);
 });
 
 test("forced input uses fusion.json when session stored mode only", async () => {
-	const cwd = mkdtempSync(join(tmpdir(), "pi-fusion-input-"));
-	mkdirSync(join(cwd, ".pi"));
-	writeFileSync(join(cwd, ".pi", "fusion.json"), JSON.stringify({
-		panel: ["openai/gpt-4.1", "anthropic/claude-sonnet-4-5"],
-		judge: "anthropic/claude-opus-4-5",
-	}));
-
-	type EventHandler = (event: unknown, ctx: unknown) => unknown | Promise<unknown>;
-	const handlers = new Map<string, EventHandler>();
-	registerFusionExtension({
-		registerTool() {},
-		registerCommand() {},
-		on(event: string, handler: EventHandler) {
-			handlers.set(event, handler);
+	await withProjectConfig(
+		{
+			panel: ["openai/gpt-4.1", "anthropic/claude-sonnet-4-5"],
+			judge: "anthropic/claude-opus-4-5",
 		},
-		getThinkingLevel: () => "off",
-	} as never);
+		async (cwd) => {
+			const host = createFakeExtensionHost({ cwd });
+			host.entries.push({
+				customType: "fusion-state",
+				data: { selectedIds: [], mode: "forced" },
+			});
+			registerFusionExtension(host.pi);
+			const result = await host.emit("input", {
+				source: "user",
+				text: "hello",
+				images: undefined,
+			});
+			eq((result as { action?: string }).action, "transform", "forced mode with config panel transforms input");
+			if (!(result as { text?: string }).text?.includes("hello")) {
+				throw new Error("expected transformed input to retain prompt");
+			}
+		},
+	);
+});
 
-	try {
-		const input = handlers.get("input");
-		if (!input) throw new Error("expected input handler");
-		const result = await input(
-			{ source: "user", text: "hello", images: undefined },
-			{
-				cwd,
-				isProjectTrusted: () => true,
-				sessionManager: {
-					getBranch: () => [{
-						type: "custom",
-						customType: "fusion-state",
-						data: { selectedIds: [], mode: "forced" },
-					}],
-				},
-				ui: { setStatus() {} },
-			},
-		);
-		eq((result as { action?: string }).action, "transform", "forced mode with config panel transforms input");
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
+test("/fusion --panel fast on rejects the mode-command conflict without mutating session mode", async () => {
+	const host = createFakeExtensionHost();
+	host.entries.push({
+		customType: "fusion-state",
+		data: { selectedIds: [], mode: "available" },
+	});
+	registerFusionExtension(host.pi);
+	const handler = host.commands.get("fusion")?.handler;
+	if (!handler) throw new Error("expected /fusion command");
+	await handler("--panel fast on", host.ctx);
+
+	eq(host.entries.length, 1, "mode conflict does not persist state");
+	eq(
+		(host.entries[0].data as { mode?: string }).mode,
+		"available",
+		"session mode remains unchanged",
+	);
+	const last = host.notifications.at(-1);
+	eq(last?.level, "warning", "conflict reports a warning");
+	eq(
+		last?.text,
+		"--panel <name> requires a prompt and cannot be combined with mode commands (on/available/off).",
+		"conflict explains the unsupported combination",
+	);
+});
+
+test("/fusion-setup is rejected in RPC mode", async () => {
+	const host = createFakeExtensionHost({ mode: "rpc", hasUI: true });
+	registerFusionExtension(host.pi);
+	const handler = host.commands.get("fusion-setup")?.handler;
+	if (!handler) throw new Error("expected /fusion-setup command");
+	await handler("", host.ctx);
+	eq(host.notifications.at(-1)?.text, "fusion-setup requires interactive TUI mode", "RPC mode rejected");
+	eq(host.notifications.at(-1)?.level, "error", "RPC rejection is an error");
+});
+
+test("fusion tool returns isError when mode is off and tool_call blocks the call", async () => {
+	const model = fakeModel("test", "model");
+	const registry = createFakeRegistry([model]);
+	const host = createFakeExtensionHost({ model, modelRegistry: registry });
+	host.entries.push({
+		customType: "fusion-state",
+		data: { selectedIds: ["test/model"], mode: "off" },
+	});
+	registerFusionExtension(host.pi);
+	const tool = host.tools.get("fusion");
+	if (!tool) throw new Error("expected fusion tool");
+	const result = await tool.execute(
+		"call-1",
+		{ prompt: "hello" },
+		undefined,
+		undefined,
+		host.ctx as never,
+	) as {
+		isError?: boolean;
+		content: Array<{ type: string; text: string }>;
+		details: { status?: string; error?: string };
+	};
+	eq(result.isError, true, "disabled tool result is marked isError");
+	eq(result.details.status, "error", "disabled tool details report error");
+	eq(result.details.error, "fusion disabled", "disabled tool error message");
+	const payload = JSON.parse(result.content[0]?.text ?? "{}") as { error?: string };
+	eq(payload.error, "fusion disabled", "content JSON reports fusion disabled");
+	eq(registry.calls.length, 0, "disabled tool never calls a provider");
+
+	const blocked = await host.emit("tool_call", { toolName: "fusion" }) as { block?: boolean; reason?: string };
+	eq(blocked.block, true, "tool_call blocks fusion while off");
+	if (!blocked.reason?.includes("Fusion is off")) {
+		throw new Error(`expected off reason, got: ${blocked.reason}`);
 	}
+});
+
+test("agent_settled warns when a named panel is unused and suppresses the warning on abort", async () => {
+	await withProjectConfig(
+		{
+			panels: {
+				fast: { models: ["test/a"] },
+			},
+		},
+		async (cwd) => {
+			const model = fakeModel("test", "a");
+			const registry = createFakeRegistry([model]);
+			const host = createFakeExtensionHost({ cwd, model, modelRegistry: registry });
+			registerFusionExtension(host.pi);
+			const fusion = host.commands.get("fusion")?.handler;
+			if (!fusion) throw new Error("expected /fusion command");
+
+			await fusion("--panel fast explain this", host.ctx);
+			await host.emit("agent_start", {});
+			await host.emit("agent_settled", { aborted: false });
+			const warnings = () =>
+				host.notifications.filter((n) => n.text.includes('Named panel "fast" was not used'));
+			eq(warnings().length, 1, "unused named panel warns after a normal settle");
+			eq(warnings()[0].level, "warning", "unused panel warning level");
+
+			await fusion("--panel fast explain this", host.ctx);
+			await host.emit("agent_start", {});
+			await host.emit("agent_settled", { aborted: true });
+			eq(warnings().length, 1, "aborted settle suppresses the warning");
+			await host.emit("agent_settled", { aborted: false });
+			eq(warnings().length, 1, "aborted settle still cleared the pending panel");
+		},
+	);
+});
+
+test("/fusion-report renders failed diagnostics on partial panel failure", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a", "test/b"],
+			judge: "test/a",
+		},
+		async (cwd) => {
+			const modelA = fakeModel("test", "a");
+			const modelB = fakeModel("test", "b");
+			const registry = createFakeRegistry([modelA, modelB], {
+				onStreamSimple: (model) => {
+					if (model.id === "a") {
+						return assistantMessage(model, "good answer", "stop", createFakeUsage());
+					}
+					return assistantMessage(
+						model,
+						"",
+						"length",
+						createFakeUsage({ input: 11, output: 22, reasoning: 3, totalTokens: 33 }),
+					);
+				},
+			});
+			const host = createFakeExtensionHost({
+				cwd,
+				model: modelA,
+				modelRegistry: registry,
+			});
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-report")?.handler;
+			if (!handler) throw new Error("expected /fusion-report command");
+			await handler("explain", host.ctx);
+
+			const report = host.editorText;
+			if (!report) throw new Error("expected report in editor");
+			if (!report.includes("**Failed models:**")) throw new Error("missing failed models section");
+			if (!report.includes("test/b — empty response")) throw new Error("missing failed model detail");
+			if (!report.includes("stop: length | truncated: yes | tokens: in 11, out 22, reasoning 3")) {
+				throw new Error(`missing failed diagnostics: ${report}`);
+			}
+			if (!report.includes("## Panel Responses") || !report.includes("good answer")) {
+				throw new Error("missing successful panel response");
+			}
+			eq(
+				host.notifications.at(-1)?.text,
+				"Fusion diagnostic report prefilled in editor.",
+				"partial failure still reports success toast",
+			);
+		},
+	);
+});
+
+test("/fusion-report renders full diagnostics and error toast on total panel failure", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a", "test/b"],
+			judge: "test/a",
+		},
+		async (cwd) => {
+			const modelA = fakeModel("test", "a");
+			const modelB = fakeModel("test", "b");
+			const registry = createFakeRegistry([modelA, modelB], {
+				onStreamSimple: (model) =>
+					assistantMessage(
+						model,
+						"",
+						"length",
+						createFakeUsage({ input: 5, output: 9, totalTokens: 14 }),
+					),
+			});
+			const host = createFakeExtensionHost({
+				cwd,
+				model: modelA,
+				modelRegistry: registry,
+			});
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-report")?.handler;
+			if (!handler) throw new Error("expected /fusion-report command");
+			await handler("explain", host.ctx);
+
+			const report = host.editorText;
+			if (!report) throw new Error("expected total failure report in editor");
+			if (!report.includes("# Fusion Report (failed)")) throw new Error("missing failed header");
+			if (!report.includes("**Error:** all panel models failed")) throw new Error("missing error line");
+			if (!report.includes("**Failed models:**")) throw new Error("missing failed models section");
+			if (!report.includes("test/a — empty response") || !report.includes("test/b — empty response")) {
+				throw new Error("missing per-model failure lines");
+			}
+			if (!report.includes("truncated: yes") || !report.includes("tokens: in 5, out 9")) {
+				throw new Error("missing truncation/usage diagnostics");
+			}
+			eq(
+				host.notifications.at(-1)?.text,
+				"Fusion report failed — diagnostic report prefilled in editor.",
+				"total failure notifies with the diagnostic toast",
+			);
+			eq(host.notifications.at(-1)?.level, "error", "total failure toast is an error");
+		},
+	);
+});
+
+test("/fusion-report reports pre-run errors without prefilling a report", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a"],
+			judge: "test/a",
+		},
+		async (cwd) => {
+			const modelA = fakeModel("test", "a");
+			const registry = createFakeRegistry([modelA]);
+			const host = createFakeExtensionHost({ cwd, model: modelA, modelRegistry: registry });
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-report")?.handler;
+			if (!handler) throw new Error("expected /fusion-report command");
+			await handler("--panel missing explain", host.ctx);
+
+			eq(host.editorText, undefined, "pre-run error does not prefill a report");
+			eq(host.notifications.at(-1)?.level, "error", "pre-run error is an error toast");
+			if (!host.notifications.at(-1)?.text.includes('Named panel "missing" is not configured.')) {
+				throw new Error(`unexpected pre-run error: ${host.notifications.at(-1)?.text}`);
+			}
+		},
+	);
+});
+
+test("/fusion-status reflects mode-only forced state and fusion.json panel", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a", "test/b"],
+			judge: "test/j",
+		},
+		async (cwd) => {
+			const host = createFakeExtensionHost({ cwd });
+			host.entries.push({
+				customType: "fusion-state",
+				data: { selectedIds: [], mode: "forced" },
+			});
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-status")?.handler;
+			if (!handler) throw new Error("expected /fusion-status command");
+			await handler("", host.ctx);
+
+			const summary = host.notifications.at(-1)?.text ?? "";
+			for (const line of [
+				"Mode: forced",
+				"Panel: test/a, test/b  (from fusion.json)",
+				"Judge: test/j",
+				"Fusion status: full",
+			]) {
+				if (!summary.includes(line)) throw new Error(`missing status line ${line}: ${summary}`);
+			}
+			eq(
+				host.statuses.at(-1),
+				{ key: "fusion", text: "Fusion forced • 2 panel • judge test/j" },
+				"status refresh publishes forced config footer",
+			);
+		},
+	);
 });
 
 test("pending panel is session-bound, agent-bound, and consumed once", () => {
@@ -182,215 +471,38 @@ test("pending panel is session-bound, agent-bound, and consumed once", () => {
 	eq(clearPendingPanel(pending, "session-a"), undefined, "matching session clears");
 });
 
-test("fusionFooterText supports full, compact, and off display modes", () => {
-	const panel = new Set(["anthropic/claude-sonnet-4-5", "openai/gpt-4.1"]);
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "forced", "full"),
-		"Fusion forced • 2 panel • judge anthropic/claude-opus-4-5",
-		"full footer includes judge while Fusion is forced",
-	);
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "forced", "full", {
-			profileName: "quality",
-			panelReasoning: "high",
-			judgeReasoning: "xhigh",
-		}),
-		"Fusion forced • named panel quality • 2 panel • panel reasoning high • judge reasoning xhigh • judge anthropic/claude-opus-4-5",
-		"full status uses the canonical profile and reasoning order",
-	);
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "forced", "compact"),
-		"Fusion forced • 2 panel",
-		"compact footer omits judge",
-	);
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "forced", "off"),
-		undefined,
-		"off footer hides fusion text",
-	);
-});
-
-test("fusionFooterText keeps the footer terse unless Fusion is forced", () => {
-	const panel = new Set(["anthropic/claude-sonnet-4-5", "openai/gpt-4.1"]);
-	const state = { profileName: "quality", panelReasoning: "high", judgeReasoning: "xhigh" } as const;
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "available", "full", state),
-		"Fusion available • 2 panel",
-		"available mode does not print panel, reasoning, or judge detail",
-	);
-	eq(
-		fusionFooterText(panel, "anthropic/claude-opus-4-5", "off", "full", state),
-		"Fusion off",
-		"off mode collapses to the mode word even with a configured panel",
-	);
-});
-
-test("fusionFooterText hides footer text when panel is empty", () => {
-	eq(fusionFooterText(new Set(), undefined, "available", "full"), undefined, "available mode with no panel hides text");
-	eq(fusionFooterText(new Set(), undefined, "off", "full"), "Fusion off", "off mode still reports disabled state");
-	eq(fusionFooterText(new Set(), undefined, "forced", "full"), undefined, "forced mode with no panel hides text");
-});
-
-function fakeContext(branch: unknown[] = []): ExtensionContext {
-	return {
-		sessionManager: {
-			getBranch: () => branch,
-		},
-	} as ExtensionContext;
-}
-
 test("lifecycle refresh publishes and clears only Fusion's keyed status", async () => {
 	await withEmptyAgentDir(async () => {
-	type EventHandler = (event: unknown, ctx: ExtensionContext) => unknown | Promise<unknown>;
-
-	const handlers = new Map<string, EventHandler>();
-	let branch: unknown[] = [{
-		type: "custom",
-		customType: "fusion-state",
-		data: {
-			selectedIds: ["anthropic/claude-sonnet-4-5"],
-			judgeId: "anthropic/claude-opus-4-5",
-			footerDisplay: "full",
-			profileName: "quality",
-			panelReasoning: "high",
-			judgeReasoning: "xhigh",
-		},
-	}];
-	const statuses: Array<{ key: string; text: string | undefined }> = [];
-	let footerCalls = 0;
-	const ctx = {
-		cwd: "/tmp/pi-fusion",
-		isProjectTrusted: () => false,
-		getContextUsage: () => ({ percent: 0, contextWindow: 128000 }),
-		model: fakeModel("anthropic", "anthropic/claude-sonnet-4-5"),
-		modelRegistry: {
-			isUsingOAuth: () => false,
-		},
-		sessionManager: {
-			getBranch: () => branch,
-		},
-		ui: {
-			setStatus: (key: string, text: string | undefined) => {
-				statuses.push({ key, text });
+		let footerCalls = 0;
+		const host = createFakeExtensionHost({
+			ui: {
+				setFooter() {
+					footerCalls++;
+				},
 			},
-			setFooter: () => {
-				footerCalls++;
-			},
-		},
-	} as unknown as ExtensionContext;
-	const pi = {
-		registerTool: () => {},
-		registerCommand: () => {},
-		on: (event: string, handler: EventHandler) => {
-			handlers.set(event, handler);
-		},
-		getThinkingLevel: () => "off",
-	};
-
-	registerFusionExtension(pi as never);
-	const refreshFooter = handlers.get("session_start");
-	if (!refreshFooter) throw new Error("expected session_start handler to be registered");
-	await refreshFooter({}, ctx);
-	eq(
-		statuses.at(-1),
-		{
-			key: "fusion",
-			text: "Fusion available • 1 panel",
-		},
-		"session refresh publishes Fusion status",
-	);
-	eq(footerCalls, 0, "Fusion never replaces Pi's footer renderer");
-
-	branch = [];
-	const refreshTree = handlers.get("session_tree");
-	if (!refreshTree) throw new Error("expected session_tree handler to be registered");
-	await refreshTree({}, ctx);
-	eq(statuses.at(-1), { key: "fusion", text: undefined }, "missing state clears stale Fusion status");
-	eq(footerCalls, 0, "clearing status does not replace Pi's footer renderer");
-	});
-});
-
-test("buildInitialState seeds panel tools from config when session has no tool choice", () => {
-	const state = buildInitialState(
-		fakeContext(),
-		[{ display: "anthropic/claude-sonnet-4-5" }],
-		{ display: "anthropic/claude-opus-4-5" },
-		"readonly",
-		"compact",
-	);
-	eq(state.panelTools, "readonly", "config panelTools initializes setup state");
-	eq(state.footerDisplay, "compact", "config footerDisplay initializes setup state");
-});
-
-test("buildInitialState lets config panel tools replace session none", () => {
-	const state = buildInitialState(
-		fakeContext([{
-			type: "custom",
+		});
+		host.entries.push({
 			customType: "fusion-state",
 			data: {
 				selectedIds: ["anthropic/claude-sonnet-4-5"],
-				panelTools: "none",
-			},
-		}]),
-		[{ display: "anthropic/claude-sonnet-4-5" }],
-		{ display: "anthropic/claude-opus-4-5" },
-		"readonly",
-		"full",
-	);
-	eq(state.panelTools, "readonly", "session none does not mask config panelTools");
-});
-
-test("buildInitialState prefers session footer display over config", () => {
-	const state = buildInitialState(
-		fakeContext([{
-			type: "custom",
-			customType: "fusion-state",
-			data: {
-				selectedIds: ["anthropic/claude-sonnet-4-5"],
-				footerDisplay: "off",
-			},
-		}]),
-		[{ display: "anthropic/claude-sonnet-4-5" }],
-		{ display: "anthropic/claude-opus-4-5" },
-		"readonly",
-		"full",
-	);
-	eq(state.footerDisplay, "off", "session footerDisplay wins");
-});
-
-test("buildInitialState uses configured status display when an older session has no override", () => {
-	const state = buildInitialState(
-		fakeContext([{
-			type: "custom",
-			customType: "fusion-state",
-			data: {
-				selectedIds: ["anthropic/claude-sonnet-4-5"],
-			},
-		}]),
-		[{ display: "anthropic/claude-sonnet-4-5" }],
-		{ display: "anthropic/claude-opus-4-5" },
-		"none",
-		"off",
-	);
-	eq(state.footerDisplay, "off", "missing session value does not override configured status display");
-});
-
-test("buildInitialState restores reasoning as a custom session snapshot", () => {
-	const state = buildInitialState(
-		fakeContext([{
-			type: "custom",
-			customType: "fusion-state",
-			data: {
-				selectedIds: ["openai/gpt-5.5"],
-				judgeId: "openai/gpt-5.5",
+				judgeId: "anthropic/claude-opus-4-5",
+				footerDisplay: "full",
 				panelReasoning: "high",
 				judgeReasoning: "xhigh",
 			},
-		}]),
-		[{ display: "legacy/model" }],
-		{ display: "legacy/judge" },
-	);
-	eq(state.profileName, undefined, "saved session is treated as a detached custom snapshot");
-	eq(state.panelReasoning, "high", "panel effort restored");
-	eq(state.judgeReasoning, "xhigh", "judge effort restored");
+		});
+		registerFusionExtension(host.pi);
+		await host.emit("session_start", {});
+		eq(
+			host.statuses.at(-1),
+			{ key: "fusion", text: "Fusion available • 1 panel" },
+			"session refresh publishes Fusion status",
+		);
+		eq(footerCalls, 0, "Fusion never replaces Pi's footer renderer");
+
+		host.entries.length = 0;
+		await host.emit("session_tree", {});
+		eq(host.statuses.at(-1), { key: "fusion", text: undefined }, "missing state clears stale Fusion status");
+		eq(footerCalls, 0, "clearing status does not replace Pi's footer renderer");
+	});
 });

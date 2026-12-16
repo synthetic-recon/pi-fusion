@@ -13,20 +13,31 @@ import type { AutocompleteItem } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { existsSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import {
-	DEFAULT_MAX_TOOL_CALLS,
-	generateConfigExample,
-	loadConfig,
-	resolveEffectiveConfig,
-	type FusionConfig,
-} from "./config.ts";
+import { generateConfigExample, loadConfig } from "./config.ts";
 import { buildRecentContextFromEntries, type FusionContextMode, normalizeContextTurns } from "./context.ts";
-import { resolveFusionModels, resolveFusionSelection, runFusion } from "./fusion.ts";
-import { modelDisplay } from "./models.ts";
-import { clampMaxToolCalls, isMutatingSelection, selectionLabel } from "./tools.ts";
-import { selectFusionSetup, type FusionMode, type FusionSetupProfile, type FusionSetupState } from "./ui.ts";
-import { formatResult } from "./format.ts";
-import type { FooterDisplay, FusionOptions, ThinkingLevel, ToolMode } from "./types.ts";
+import {
+	formatFooterStatus,
+	formatReport,
+	formatSetupNotification,
+	formatStatusSummary,
+	modeLabel,
+} from "./format.ts";
+import { runFusion } from "./fusion.ts";
+import {
+	buildSessionOptions,
+	buildSetupInitialState,
+	modelDisplay,
+	normalizeMode,
+	persistSessionState,
+	resolveDisplayState,
+	resolveFusionPlan,
+	resolveFusionProfiles,
+	restoreSessionState,
+} from "./selection.ts";
+import { isMutatingSelection } from "./tools.ts";
+import { selectFusionSetup } from "./ui.ts";
+import type { FusionMode, FusionOptions, FusionSetupState, ResolvedDisplayState } from "./types.ts";
+
 const FusionParams = Type.Object(
 	{
 		prompt: Type.String({
@@ -65,17 +76,19 @@ export type PanelCommandParseResult =
 
 /** Consume only a leading `--panel <name>` pair; the remaining prompt is opaque. */
 export function parsePanelCommand(args: string): PanelCommandParseResult {
-	if (!args.startsWith("--panel") || (args.length > 7 && !/\s/.test(args[7]))) {
+	const trimmedStart = args.trimStart();
+	if (!trimmedStart.startsWith("--panel") || (trimmedStart.length > 7 && !/\s/.test(trimmedStart[7]))) {
 		return { ok: true, prompt: args.trim() };
 	}
 	let cursor = 7;
-	while (cursor < args.length && /\s/.test(args[cursor])) cursor++;
-	if (cursor >= args.length) return { ok: false, error: "Missing named panel name after --panel." };
+	while (cursor < trimmedStart.length && /\s/.test(trimmedStart[cursor])) cursor++;
+	if (cursor >= trimmedStart.length) return { ok: false, error: "Missing named panel name after --panel." };
 	const nameStart = cursor;
-	while (cursor < args.length && !/\s/.test(args[cursor])) cursor++;
-	const panelName = args.slice(nameStart, cursor);
-	if (cursor >= args.length) return { ok: false, error: `Missing prompt after named panel "${panelName}".` };
-	const prompt = args.slice(cursor + 1);
+	while (cursor < trimmedStart.length && !/\s/.test(trimmedStart[cursor])) cursor++;
+	const panelName = trimmedStart.slice(nameStart, cursor);
+	while (cursor < trimmedStart.length && /\s/.test(trimmedStart[cursor])) cursor++;
+	if (cursor >= trimmedStart.length) return { ok: false, error: `Missing prompt after named panel "${panelName}".` };
+	const prompt = trimmedStart.slice(cursor);
 	if (!prompt.trim()) return { ok: false, error: `Missing prompt after named panel "${panelName}".` };
 	return { ok: true, panelName, prompt };
 }
@@ -114,213 +127,9 @@ export function clearPendingPanel(
 	return pending?.sessionId === sessionId ? undefined : pending;
 }
 
-function normalizeMode(state: { enabled?: boolean; mode?: FusionMode } | undefined): FusionMode {
-	if (state?.mode) return state.mode;
-	return state?.enabled ? "forced" : "available";
-}
-
-function modeLabel(mode: FusionMode): string {
-	if (mode === "forced") return "Fusion forced";
-	if (mode === "off") return "Fusion off";
-	return "Fusion available";
-}
-
-export function normalizeFooterDisplay(value: unknown): FooterDisplay {
-	return value === "off" || value === "compact" || value === "full" ? value : "full";
-}
-
-function effectiveFooterDisplay(ctx: ExtensionContext): FooterDisplay {
-	const sessionDisplay = restoreSessionState(ctx)?.footerDisplay;
-	return normalizeFooterDisplay(sessionDisplay ?? loadConfig(ctx.cwd, ctx.isProjectTrusted()).footerDisplay);
-}
-
-function footerStatusLine(display: FooterDisplay): string {
-	return `Fusion status: ${display}`;
-}
-
-/**
- * Panel/judge/reasoning/tools detail is only worth footer space while every prompt actually runs
- * through the panel. In the default "available" state (or with Fusion off) it is just noise.
- */
-function showsFooterDetail(mode: FusionMode, display: FooterDisplay): boolean {
-	return display === "full" && mode === "forced";
-}
-
-export function fusionFooterText(
-	selectedIds: Set<string>,
-	judgeId: string | undefined,
-	mode: FusionMode = "available",
-	display: FooterDisplay = "full",
-	state?: Pick<FusionSetupState, "profileName" | "panelReasoning" | "judgeReasoning">,
-): string | undefined {
-	if (display === "off") return undefined;
-	if (mode === "off") return "Fusion off";
-	if (selectedIds.size === 0) return undefined;
-	const panel = Array.from(selectedIds);
-	if (!showsFooterDetail(mode, display)) return `${modeLabel(mode)} • ${panel.length} panel`;
-	const judge = judgeId ?? panel[0];
-	const parts = [modeLabel(mode)];
-	if (state?.profileName) parts.push(`named panel ${state.profileName}`);
-	parts.push(`${panel.length} panel`);
-	if (state?.panelReasoning) parts.push(`panel reasoning ${state.panelReasoning}`);
-	if (state?.judgeReasoning) parts.push(`judge reasoning ${state.judgeReasoning}`);
-	parts.push(`judge ${judge}`);
-	return parts.join(" • ");
-}
-
-/** Footer/status suffix describing panel tool access, when enabled. */
-function toolsSuffix(state: FusionSetupState | undefined): string {
-	const sel = state?.panelTools;
-	if (!sel || sel === "none") return "";
-	return ` • tools: ${selectionLabel(sel)}·${clampMaxToolCalls(state?.maxToolCalls)}${isMutatingSelection(sel) ? " ⚠" : ""}`;
-}
-
-/** Human-readable tools line for /fusion-status. */
-function toolsStatusLine(state: FusionSetupState | undefined): string {
-	const sel = state?.panelTools;
-	if (!sel || sel === "none") return "Tools: off";
-	const calls = clampMaxToolCalls(state?.maxToolCalls);
-	return `Tools: ${selectionLabel(sel)} (max ${calls}${isMutatingSelection(sel) ? ", panel serialized" : ""})`;
-}
-
-function updateStatus(
-	ctx: ExtensionContext,
-	selectedIds: Set<string>,
-	judgeId: string | undefined,
-	mode: FusionMode = "available",
-) {
-	const footerDisplay = effectiveFooterDisplay(ctx);
-	const state = effectivePanel(ctx);
-	const baseText = fusionFooterText(selectedIds, judgeId, mode, footerDisplay, state);
-	const fusionText = baseText && showsFooterDetail(mode, footerDisplay) ? baseText + toolsSuffix(state) : baseText;
-	ctx.ui.setStatus("fusion", fusionText);
-}
-
-function persistSessionState(
-	pi: ExtensionAPI,
-	selectedIds: Set<string>,
-	judgeId: string | undefined,
-	mode: FusionMode = "available",
-	settings: Pick<FusionSetupState, "panelTools" | "maxToolCalls" | "toolsConsented" | "footerDisplay" | "panelReasoning" | "judgeReasoning"> = {},
-) {
-	pi.appendEntry("fusion-state", {
-		selectedIds: Array.from(selectedIds),
-		judgeId,
-		enabled: mode === "forced",
-		mode,
-		panelTools: settings.panelTools,
-		maxToolCalls: settings.maxToolCalls,
-		toolsConsented: settings.toolsConsented,
-		footerDisplay: settings.footerDisplay,
-		panelReasoning: settings.panelReasoning,
-		judgeReasoning: settings.judgeReasoning,
-		timestamp: Date.now(),
-	});
-}
-
-function restoreSessionState(ctx: ExtensionContext): FusionSetupState | undefined {
-	const entries = ctx.sessionManager.getBranch();
-	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i];
-		if (entry.type === "custom" && entry.customType === "fusion-state" && "data" in entry && entry.data) {
-			const data = entry.data as {
-				selectedIds?: string[];
-				judgeId?: string;
-				enabled?: boolean;
-				mode?: FusionMode;
-				panelTools?: ToolMode;
-				maxToolCalls?: number;
-				toolsConsented?: boolean;
-				footerDisplay?: FooterDisplay;
-				panelReasoning?: ThinkingLevel;
-				judgeReasoning?: ThinkingLevel;
-			};
-			const mode = normalizeMode(data);
-			return {
-				selectedIds: new Set(data.selectedIds ?? []),
-				judgeId: data.judgeId,
-				enabled: mode === "forced",
-				mode,
-				panelTools: data.panelTools,
-				maxToolCalls: data.maxToolCalls,
-				toolsConsented: data.toolsConsented,
-				footerDisplay: data.footerDisplay === undefined
-					? undefined
-					: normalizeFooterDisplay(data.footerDisplay),
-				panelReasoning: data.panelReasoning,
-				judgeReasoning: data.judgeReasoning,
-			};
-		}
-	}
-	return undefined;
-}
-
-/**
- * Panel from fusion.json / named defaultPanel. Used by the footer and by
- * `/fusion on` so forced mode does not require a /fusion-setup session snapshot.
- */
-function configFallbackState(ctx: ExtensionContext): FusionSetupState | undefined {
-	const cfg = loadConfig(ctx.cwd, ctx.isProjectTrusted());
-	const effective = resolveEffectiveConfig(cfg);
-	if (effective.ok && ((effective.config.panel && effective.config.panel.length > 0) || effective.config.judge)) {
-		return {
-			selectedIds: new Set(effective.config.panel ?? []),
-			judgeId: effective.config.judge,
-			profileName: effective.profileName,
-			panelReasoning: effective.config.panelReasoning,
-			judgeReasoning: effective.config.judgeReasoning,
-			mode: "available",
-			panelTools: typeof effective.config.panelTools === "string" ? effective.config.panelTools : undefined,
-			maxToolCalls: effective.config.maxToolCalls,
-			footerDisplay: normalizeFooterDisplay(effective.config.footerDisplay),
-		};
-	}
-	return undefined;
-}
-
-/**
- * Session snapshot if it has a panel; otherwise fusion.json / defaultPanel.
- * Session mode (including forced with empty selectedIds) is preserved so
- * `/fusion on` can write mode only and leave config as the panel source.
- */
-function effectivePanel(ctx: ExtensionContext): FusionSetupState | undefined {
-	const session = restoreSessionState(ctx);
-	if (session?.selectedIds.size) return session;
-	const config = configFallbackState(ctx);
-	if (!config) return session;
-	if (!session) return config;
-	return {
-		...config,
-		mode: normalizeMode(session),
-		enabled: normalizeMode(session) === "forced",
-		panelTools: session.panelTools && session.panelTools !== "none" ? session.panelTools : config.panelTools,
-		maxToolCalls: session.maxToolCalls ?? config.maxToolCalls,
-		toolsConsented: session.toolsConsented,
-		footerDisplay: session.footerDisplay ?? config.footerDisplay,
-		panelReasoning: session.panelReasoning ?? config.panelReasoning,
-		judgeReasoning: session.judgeReasoning ?? config.judgeReasoning,
-	};
-}
-
-function sessionFusionOptions(ctx: ExtensionContext): FusionOptions {
-	const sessionState = restoreSessionState(ctx);
-	const panel = effectivePanel(ctx);
-	// Only contribute the session tool mode when it's an explicit non-"none" choice,
-	// so the default "none" doesn't mask a fusion.json panelTools setting.
-	const tools: FusionOptions = {
-		panel_tools:
-			sessionState?.panelTools && sessionState.panelTools !== "none" ? sessionState.panelTools : undefined,
-		max_tool_calls: sessionState?.maxToolCalls,
-		panel_reasoning: sessionState?.panelReasoning,
-		judge_reasoning: sessionState?.judgeReasoning,
-	};
-	// Config/defaultPanel stay the runFusion source until /fusion-setup writes selectedIds.
-	if (!sessionState?.selectedIds.size) return tools;
-	return {
-		...tools,
-		analysis_models: Array.from(panel?.selectedIds ?? sessionState.selectedIds),
-		model: panel?.judgeId ?? sessionState.judgeId ?? Array.from(sessionState.selectedIds)[0],
-	};
+function updateStatus(ctx: ExtensionContext, display?: ResolvedDisplayState) {
+	const state = display ?? resolveDisplayState(ctx);
+	ctx.ui.setStatus("fusion", formatFooterStatus(state));
 }
 
 function isFusionPrompt(text: string): boolean {
@@ -338,41 +147,6 @@ function forceFusionPrompt(prompt: string): string {
 		prompt,
 	].join("\n");
 }
-
-export function buildInitialState(
-	ctx: ExtensionContext,
-	resolvedPanel: ModelWithDisplay[],
-	resolvedJudge: ModelWithDisplay,
-	configPanelTools?: FusionConfig["panelTools"],
-	configFooterDisplay?: FusionConfig["footerDisplay"],
-	setup: {
-		profiles?: Record<string, FusionSetupProfile>;
-		profileName?: string;
-		panelReasoning?: ThinkingLevel;
-		judgeReasoning?: ThinkingLevel;
-	} = {},
-): FusionSetupState {
-	const sessionState = restoreSessionState(ctx);
-	const configTools = typeof configPanelTools === "string" ? configPanelTools : undefined;
-	return {
-		selectedIds: sessionState?.selectedIds ?? new Set(resolvedPanel.map((m) => m.display)),
-		judgeId: sessionState?.judgeId ?? resolvedJudge.display,
-		profileName: sessionState ? undefined : setup.profileName,
-		profiles: setup.profiles,
-		panelReasoning: sessionState?.panelReasoning ?? setup.panelReasoning,
-		judgeReasoning: sessionState?.judgeReasoning ?? setup.judgeReasoning,
-		enabled: normalizeMode(sessionState) === "forced",
-		mode: normalizeMode(sessionState),
-		panelTools: sessionState?.panelTools && sessionState.panelTools !== "none"
-			? sessionState.panelTools
-			: configTools ?? "none",
-		maxToolCalls: sessionState?.maxToolCalls ?? DEFAULT_MAX_TOOL_CALLS,
-		toolsConsented: sessionState?.toolsConsented ?? false,
-		footerDisplay: sessionState?.footerDisplay ?? normalizeFooterDisplay(configFooterDisplay),
-	};
-}
-
-type ModelWithDisplay = { display: string };
 
 async function applySetup(
 	pi: ExtensionAPI,
@@ -403,18 +177,20 @@ async function applySetup(
 	state.toolsConsented = toolsConsented;
 
 	const mode = normalizeMode(state);
-	persistSessionState(pi, state.selectedIds, state.judgeId, mode, state);
-	updateStatus(ctx, state.selectedIds, state.judgeId, mode);
-	const panelNames = Array.from(state.selectedIds).join(", ");
-	const profileNote = state.profileName ? `\nNamed panel: ${state.profileName}` : "";
-	const reasoningNote = `\nPanel reasoning: ${state.panelReasoning ?? "off"}\nJudge reasoning: ${state.judgeReasoning ?? "off"}`;
-	const toolsNote = state.panelTools && state.panelTools !== "none"
-		? `\nTools: ${selectionLabel(state.panelTools)} (max ${clampMaxToolCalls(state.maxToolCalls)})`
-		: "";
-	ctx.ui.notify(
-		`Panel: ${panelNames}\nJudge: ${state.judgeId}${profileNote}${reasoningNote}${toolsNote}${warnings.length ? "\nWarnings: " + warnings.join("; ") : ""}`,
-		"info",
-	);
+	persistSessionState(pi, {
+		selectedIds: state.selectedIds,
+		judgeId: state.judgeId,
+		mode,
+		panelTools: state.panelTools,
+		panelToolsExplicit: state.panelToolsExplicit,
+		maxToolCalls: state.maxToolCalls,
+		toolsConsented: state.toolsConsented,
+		footerDisplay: state.footerDisplay,
+		panelReasoning: state.panelReasoning,
+		judgeReasoning: state.judgeReasoning,
+	});
+	updateStatus(ctx);
+	ctx.ui.notify(formatSetupNotification(state, warnings), "info");
 	return true;
 }
 
@@ -439,6 +215,7 @@ export default function (pi: ExtensionAPI) {
 			"The fusion tool accepts only prompt and conversation-context controls; panel, judge, reasoning, tools, and budgets remain user-owned configuration.",
 		],
 		parameters: FusionParams,
+		exposure: "model-only",
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const consumed = consumePendingPanel(pendingPanel, ctx.sessionManager.getSessionId());
 			pendingPanel = consumed.pending;
@@ -447,9 +224,10 @@ export default function (pi: ExtensionAPI) {
 				return {
 					content: [{ type: "text", text: JSON.stringify({ status: "error", error: "fusion disabled" }, null, 2) }],
 					details: { status: "error", responses: [], error: "fusion disabled", failure_reason: "unexpected_error" },
+					isError: true,
 				};
 			}
-			const sessionOptions = sessionFusionOptions(ctx);
+			const sessionOptions = buildSessionOptions(ctx);
 			const contextMode = (params.context_mode ?? "none") as FusionContextMode;
 			const contextText = contextMode === "recent"
 				? buildRecentContextFromEntries(ctx.sessionManager.getBranch(), normalizeContextTurns(params.context_turns))
@@ -459,13 +237,8 @@ export default function (pi: ExtensionAPI) {
 			// The invoking model cannot set or override any of it; it controls only the prompt
 			// and the conversation-context options above.
 			const options: FusionOptions = {
+				...sessionOptions,
 				panel_profile: consumed.panelName,
-				analysis_models: sessionOptions.analysis_models,
-				model: sessionOptions.model,
-				panel_tools: sessionOptions.panel_tools,
-				max_tool_calls: sessionOptions.max_tool_calls,
-				panel_reasoning: sessionOptions.panel_reasoning,
-				judge_reasoning: sessionOptions.judge_reasoning,
 				context_text: contextText,
 			};
 			return runFusion(
@@ -484,13 +257,13 @@ export default function (pi: ExtensionAPI) {
 	});
 
 	async function validateNamedPanel(name: string, ctx: ExtensionContext): Promise<string | undefined> {
-		const selection = await resolveFusionSelection(
+		const plan = await resolveFusionPlan(
 			loadConfig(ctx.cwd, ctx.isProjectTrusted()),
 			ctx.modelRegistry,
 			ctx.model,
 			{ panel_profile: name },
 		);
-		return selection.ok ? undefined : selection.result.details.error ?? `Named panel "${name}" is unavailable.`;
+		return plan.ok ? undefined : plan.error ?? `Named panel "${name}" is unavailable.`;
 	}
 
 	pi.registerCommand("fusion", {
@@ -513,7 +286,6 @@ export default function (pi: ExtensionAPI) {
 			}
 			const prompt = parsed.prompt;
 			const sessionState = restoreSessionState(ctx);
-			const panel = effectivePanel(ctx);
 			const lower = prompt.toLowerCase();
 			const modeCommand: FusionMode | undefined =
 				lower === "off" || lower === "disable" || lower === "disabled"
@@ -524,26 +296,41 @@ export default function (pi: ExtensionAPI) {
 							? "forced"
 							: undefined;
 
+			if (parsed.panelName && modeCommand) {
+				const message = "--panel <name> requires a prompt and cannot be combined with mode commands (on/available/off).";
+				if (ctx.mode === "print") console.log(message);
+				else ctx.ui.notify(message, "warning");
+				return;
+			}
+
 			if (!prompt || modeCommand) {
 				pendingPanel = undefined;
-				if (!panel?.selectedIds.size && (modeCommand === "forced" || (!prompt && !modeCommand))) {
+				const display = resolveDisplayState(ctx);
+				if (display.selectedIds.size === 0 && (modeCommand === "forced" || (!prompt && !modeCommand))) {
 					const message = "No fusion setup yet: configure fusion.json / defaultPanel, run /fusion-setup, or use /fusion off to disable.";
 					if (ctx.mode === "print") console.log(message);
 					else ctx.ui.notify(message, "warning");
 					return;
 				}
 
-				const selectedIds = sessionState?.selectedIds ?? new Set<string>();
-				const judgeId = sessionState?.judgeId;
 				const currentMode = normalizeMode(sessionState);
 				const nextMode = modeCommand ?? (currentMode === "forced" ? "available" : "forced");
-				persistSessionState(pi, selectedIds, judgeId, nextMode, sessionState ?? {});
-				const displayIds = panel?.selectedIds ?? selectedIds;
-				const displayJudge = panel?.judgeId ?? judgeId;
-				updateStatus(ctx, displayIds, displayJudge, nextMode);
-				const footerDisplay = effectiveFooterDisplay(ctx);
-				const summaryBase = fusionFooterText(displayIds, displayJudge, nextMode, footerDisplay) ?? modeLabel(nextMode);
-				const summary = footerDisplay === "full" && nextMode === "forced" ? summaryBase + toolsSuffix(sessionState ?? panel) : summaryBase;
+				persistSessionState(pi, {
+					selectedIds: sessionState?.selectedIds ?? new Set(),
+					judgeId: sessionState?.judgeId,
+					mode: nextMode,
+					panelTools: sessionState?.panelTools,
+					panelToolsExplicit: sessionState?.panelToolsExplicit,
+					maxToolCalls: sessionState?.maxToolCalls,
+					toolsConsented: sessionState?.toolsConsented,
+					footerDisplay: sessionState?.footerDisplay,
+					panelReasoning: sessionState?.panelReasoning,
+					judgeReasoning: sessionState?.judgeReasoning,
+				});
+				const nextDisplay = resolveDisplayState(ctx);
+				const statusText = formatFooterStatus(nextDisplay);
+				ctx.ui.setStatus("fusion", statusText);
+				const summary = statusText ?? modeLabel(nextMode);
 				if (ctx.mode === "print") console.log(summary);
 				else ctx.ui.notify(summary, "info");
 				return;
@@ -572,9 +359,7 @@ export default function (pi: ExtensionAPI) {
 				pendingPanel = undefined;
 			}
 
-			if (sessionState?.selectedIds.size) {
-				updateStatus(ctx, sessionState.selectedIds, sessionState.judgeId, normalizeMode(sessionState));
-			}
+			updateStatus(ctx);
 
 			if (ctx.mode === "print") {
 				console.log(forceFusionPrompt(prompt));
@@ -603,8 +388,8 @@ export default function (pi: ExtensionAPI) {
 			}
 
 			const sessionState = restoreSessionState(ctx);
-			if (sessionState?.selectedIds.size) updateStatus(ctx, sessionState.selectedIds, sessionState.judgeId, normalizeMode(sessionState));
-			const overrides = sessionFusionOptions(ctx);
+			updateStatus(ctx);
+			const overrides = buildSessionOptions(ctx);
 			if (parsed.panelName) overrides.panel_profile = parsed.panelName;
 
 			ctx.ui.setWorkingMessage("Running fusion report...");
@@ -620,34 +405,23 @@ export default function (pi: ExtensionAPI) {
 					sessionState?.toolsConsented ?? false,
 					ctx.signal,
 				);
-				if (result.details.status === "error") {
-					const error = result.details.error ?? "Fusion report failed.";
+				const details = result.details;
+				if (details.status === "error" && (details.failed_models?.length ?? 0) === 0) {
+					const error = details.error ?? "Fusion report failed.";
 					if (ctx.mode === "print") console.log(error);
 					else ctx.ui.notify(error, "error");
 					return;
 				}
-				const failed = (result.details.failed_models ?? []).map((f) => ({
-					model: f.model,
-					provider: f.model.split("/")[0] ?? "",
-					id: f.model.split("/").slice(1).join("/"),
-					content: "",
-					error: f.error,
-				}));
-				const responses = result.details.responses.map((r) => ({
-					model: r.model,
-					provider: r.model.split("/")[0] ?? "",
-					id: r.model.split("/").slice(1).join("/"),
-					content: r.content,
-				}));
-				const report = formatResult(result.details.analysis, responses, failed, {
-					...result.details,
-					panel_models: result.details.panel_models ?? [],
-					judge_model: result.details.judge_model ?? "unknown",
-				});
-				if (ctx.mode === "print") console.log(report);
-				else {
+				const report = formatReport(details);
+				if (ctx.mode === "print") {
+					console.log(report);
+				} else {
 					ctx.ui.setEditorText(report);
-					ctx.ui.notify("Fusion diagnostic report prefilled in editor.", "info");
+					if (details.status === "error") {
+						ctx.ui.notify("Fusion report failed — diagnostic report prefilled in editor.", "error");
+					} else {
+						ctx.ui.notify("Fusion diagnostic report prefilled in editor.", "info");
+					}
 				}
 			} finally {
 				ctx.ui.setWorkingMessage();
@@ -658,8 +432,8 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("fusion-setup", {
 		description: "Open the fusion model setup UI",
 		handler: async (_args, ctx) => {
-			if (!ctx.hasUI) {
-				ctx.ui.notify("fusion-setup requires interactive mode", "error");
+			if (!ctx.hasUI || (ctx.mode !== undefined && ctx.mode !== "tui")) {
+				ctx.ui.notify("fusion-setup requires interactive TUI mode", "error");
 				return;
 			}
 
@@ -669,50 +443,29 @@ export default function (pi: ExtensionAPI) {
 				return;
 			}
 			const config = loadConfig(ctx.cwd, ctx.isProjectTrusted());
-			const selection = await resolveFusionSelection(
+			const plan = await resolveFusionPlan(
 				config,
 				ctx.modelRegistry,
 				ctx.model,
 				{},
 			);
-			if (!selection.ok) {
-				ctx.ui.notify(selection.result.details.error ?? "Fusion setup could not resolve models.", "error");
+			if (!plan.ok) {
+				ctx.ui.notify(plan.error ?? "Fusion setup could not resolve models.", "error");
 				return;
 			}
-			const { panel, judge, warnings } = selection.resolution;
-			const profiles: Record<string, FusionSetupProfile> = {};
-			const profileNames = Object.keys(config.panels ?? {}).sort();
-			const resolvedProfiles = await Promise.all(
-				profileNames.map((name) => resolveFusionSelection(
-					config,
-					ctx.modelRegistry,
-					ctx.model,
-					{ panel_profile: name },
-				)),
-			);
-			for (let i = 0; i < profileNames.length; i++) {
-				const name = profileNames[i];
-				const profile = resolvedProfiles[i];
-				if (!profile.ok) continue;
-				profiles[name] = {
-					selectedIds: profile.resolution.panel.map(modelDisplay),
-					judgeId: modelDisplay(profile.resolution.judge),
-					panelReasoning: profile.config.panelReasoning,
-					judgeReasoning: profile.config.judgeReasoning,
-				};
-			}
+			const { panel, judge, warnings } = plan.resolution;
+			const profiles = await resolveFusionProfiles(config, ctx.modelRegistry, ctx.model);
 
-			const initial: FusionSetupState = buildInitialState(
+			const initial = buildSetupInitialState(
 				ctx,
 				panel.map((m) => ({ display: modelDisplay(m) })),
 				{ display: modelDisplay(judge) },
-				config.panelTools,
-				config.footerDisplay,
+				config,
 				{
 					profiles,
-					profileName: selection.resolution.profileName,
-					panelReasoning: selection.config.panelReasoning,
-					judgeReasoning: selection.config.judgeReasoning,
+					profileName: plan.resolution.profileName,
+					panelReasoning: plan.config.panelReasoning,
+					judgeReasoning: plan.config.judgeReasoning,
 				},
 			);
 
@@ -741,14 +494,18 @@ export default function (pi: ExtensionAPI) {
 			// immediately (no "model not authed" warnings from placeholder ids).
 			let example: ReturnType<typeof generateConfigExample>;
 			try {
-				const { panel, judge } = await resolveFusionModels(
-					ctx.cwd,
+				const plan = await resolveFusionPlan(
+					loadConfig(ctx.cwd, ctx.isProjectTrusted()),
 					ctx.modelRegistry,
 					ctx.model,
-					ctx.isProjectTrusted(),
 					{},
 				);
-				example = generateConfigExample(panel.map(modelDisplay), modelDisplay(judge));
+				example = plan.ok
+					? generateConfigExample(
+						plan.resolution.panel.map(modelDisplay),
+						modelDisplay(plan.resolution.judge),
+					)
+					: generateConfigExample();
 			} catch {
 				example = generateConfigExample();
 			}
@@ -781,28 +538,9 @@ export default function (pi: ExtensionAPI) {
 	pi.registerCommand("fusion-status", {
 		description: "Show the current fusion mode, panel, and judge",
 		handler: async (_args, ctx) => {
-			const session = restoreSessionState(ctx);
-			const state = effectivePanel(ctx);
-			const fromConfig = !session?.selectedIds.size && !!state?.selectedIds.size;
-			const footerDisplay = effectiveFooterDisplay(ctx);
-			const lines: string[] = [];
-			if (!state?.selectedIds.size) {
-				lines.push(normalizeMode(state) === "off" ? "Fusion is off." : "Fusion is not set up. Run /fusion-setup or add a fusion.json.");
-			} else {
-				const mode = normalizeMode(state);
-				lines.push(`Mode: ${mode}`);
-				if (state.profileName) lines.push(`Named panel: ${state.profileName}`);
-				lines.push(`Panel: ${Array.from(state.selectedIds).join(", ")}${fromConfig ? "  (from fusion.json)" : ""}`);
-				lines.push(`Judge: ${state.judgeId ?? Array.from(state.selectedIds)[0]}`);
-				lines.push(`Panel reasoning: ${state.panelReasoning ?? "off"}`);
-				lines.push(`Judge reasoning: ${state.judgeReasoning ?? "off"}`);
-				lines.push(toolsStatusLine(state));
-				lines.push(footerStatusLine(footerDisplay));
-				lines.push("");
-				lines.push("Use /fusion to toggle available/forced, /fusion off to disable, /fusion <prompt> to force once. Change panel tools with /fusion-setup.");
-			}
-			updateStatus(ctx, state?.selectedIds ?? new Set(), state?.judgeId, normalizeMode(state));
-			const text = lines.join("\n");
+			const state = resolveDisplayState(ctx);
+			updateStatus(ctx, state);
+			const text = formatStatusSummary(state);
 			if (ctx.mode === "print") console.log(text);
 			else ctx.ui.notify(text, "info");
 		},
@@ -820,20 +558,19 @@ export default function (pi: ExtensionAPI) {
 		if (event.source === "extension") return { action: "continue" };
 		if (event.text.trim().startsWith("/")) return { action: "continue" };
 		if (isFusionPrompt(event.text.trim())) return { action: "continue" };
-		const state = restoreSessionState(ctx);
-		if (normalizeMode(state) !== "forced") return { action: "continue" };
-		const panel = effectivePanel(ctx);
-		if (!panel?.selectedIds.size) return { action: "continue" };
-		updateStatus(ctx, panel.selectedIds, panel.judgeId, "forced");
+		const display = resolveDisplayState(ctx);
+		if (display.mode !== "forced") return { action: "continue" };
+		if (display.selectedIds.size === 0) return { action: "continue" };
+		updateStatus(ctx, display);
 		return { action: "transform", text: forceFusionPrompt(event.text), images: event.images };
 	});
 
 	pi.on("agent_start", async (_event, ctx) => {
 		pendingPanel = activatePendingPanel(pendingPanel, ctx.sessionManager.getSessionId());
 	});
-	pi.on("agent_end", async (_event, ctx) => {
+	pi.on("agent_settled", async (event, ctx) => {
 		const sessionId = ctx.sessionManager.getSessionId();
-		if (pendingPanel?.sessionId === sessionId && pendingPanel.agentActive && ctx.mode !== "print") {
+		if (!event.aborted && pendingPanel?.sessionId === sessionId && pendingPanel.agentActive && ctx.mode !== "print") {
 			ctx.ui.notify(`Named panel "${pendingPanel.panelName}" was not used because the agent did not call Fusion.`, "warning");
 		}
 		pendingPanel = clearPendingPanel(pendingPanel, sessionId);
@@ -845,8 +582,7 @@ export default function (pi: ExtensionAPI) {
 	// Refresh Fusion's keyed status whenever the session/model changes (pi.on is overloaded per
 	// event name, so register the shared handler for each rather than looping).
 	const refreshFooter = (ctx: ExtensionContext) => {
-		const state = effectivePanel(ctx);
-		updateStatus(ctx, state?.selectedIds ?? new Set(), state?.judgeId, normalizeMode(state));
+		updateStatus(ctx);
 	};
 	pi.on("session_start", async (_event, ctx) => {
 		pendingPanel = undefined;
