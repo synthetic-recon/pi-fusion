@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.9.3
+
 - The `/fusion-init` fallback template now suggests `anthropic/claude-sonnet-5-5` instead of `anthropic/claude-sonnet-4-5`, which Anthropic retires on 2026-11-30. Pi's model metadata marks Sonnet 5.5 as not accepting `temperature`, so fusion already omits it for that model.
 - Fusion's footer status is now terse unless Fusion actually runs every prompt: the named panel, panel count, reasoning, and judge are listed only in forced mode (`/fusion on`). `available` renders as `Fusion available • N panel` and `off` renders as `Fusion off`, so a configured `defaultPanel` no longer fills the footer in sessions that never use Fusion.
 - Footer lifecycle tests run against an isolated `PI_CODING_AGENT_DIR`, so a developer's own `~/.pi/agent/fusion.json` can no longer change the expected status text.
