@@ -2,16 +2,21 @@
  * Tests for pi-fusion pipeline helpers.
  */
 
-import { fauxAssistantMessage } from "@earendil-works/pi-ai";
-import type { AssistantMessage, Usage } from "@earendil-works/pi-ai";
-import { registerFauxProvider } from "@earendil-works/pi-ai/compat";
+import type { AssistantMessage, Context, ModelsSimpleStreamOptions } from "@earendil-works/pi-ai";
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { compactFusionToolText, emptyPanelError, parseFusionAnalysis, resolveFusionSelection, resolvePanelReasoning, runFusion } from "../fusion.ts";
-import { buildPanelSystemPrompt } from "../prompts.ts";
-import type { Api, Model, ThinkingLevel } from "../types.ts";
-import { eq, fakeModel, test } from "./_harness.ts";
+import {
+	compactFusionToolText,
+	emptyPanelError,
+	parseFusionAnalysis,
+	resolveFusionSelection,
+	resolvePanelReasoning,
+	runFusion,
+} from "../fusion.ts";
+import { buildPanelSystemPrompt } from "../llm.ts";
+import type { Api, Model, ThinkingLevel, Usage } from "../types.ts";
+import { createFakeRegistry, createFakeUsage, eq, fakeModel, test, withEmptyAgentDir } from "./_harness.ts";
 
 test("parseFusionAnalysis defaults missing arrays to empty", () => {
 	const parsed = parseFusionAnalysis({ consensus: ["agreed"] });
@@ -69,22 +74,67 @@ test("emptyPanelError attributes a capped empty to the loop guard/budget", () =>
 	eq(emptyPanelError("", true), "no text answer (tool-call budget or loop guard hit)", "capped + empty");
 });
 
-function registryFor(models: Model<Api>[], authed: Set<string> = new Set(models.map((m) => `${m.provider}/${m.id}`))) {
+// ---------------------------------------------------------------------------
+// Stream-backed registry helpers
+// ---------------------------------------------------------------------------
+
+type StreamHandler = (
+	model: Model<Api>,
+	context: Context,
+	options?: ModelsSimpleStreamOptions,
+) => AssistantMessage;
+
+function reply(
+	model: Model<Api>,
+	text: string,
+	stopReason: AssistantMessage["stopReason"] = "stop",
+	usage: Usage = createFakeUsage(),
+): AssistantMessage {
 	return {
-		find(provider: string, id: string) {
-			return models.find((m) => m.provider === provider && m.id === id);
-		},
-		getAll() {
-			return models;
-		},
-		getAvailable() {
-			return models.filter((m) => authed.has(`${m.provider}/${m.id}`));
-		},
-		hasConfiguredAuth(model: Model<Api>) {
-			return authed.has(`${model.provider}/${model.id}`);
-		},
-	} as any;
+		role: "assistant",
+		content: [{ type: "text", text }],
+		api: model.api,
+		provider: model.provider,
+		model: model.id,
+		usage,
+		stopReason,
+		timestamp: Date.now(),
+	};
 }
+
+function textReply(
+	text: string,
+	stopReason: AssistantMessage["stopReason"] = "stop",
+	usage?: Usage,
+): StreamHandler {
+	return (model) => reply(model, text, stopReason, usage);
+}
+
+function scriptedRegistry(
+	models: Model<Api>[],
+	script: Record<string, StreamHandler[]>,
+	unauthed: Set<string> = new Set(),
+) {
+	const queues = new Map<string, StreamHandler[]>();
+	for (const [key, handlers] of Object.entries(script)) queues.set(key, [...handlers]);
+	return createFakeRegistry(models, {
+		unauthed,
+		onStreamSimple(model, context, options) {
+			const key = `${model.provider}/${model.id}`;
+			const queue = queues.get(key);
+			if (!queue || queue.length === 0) throw new Error(`unexpected model call: ${key}`);
+			return queue.shift()!(model, context, options);
+		},
+	});
+}
+
+const JUDGE_JSON = JSON.stringify({
+	consensus: ["both agree"],
+	contradictions: [],
+	partial_coverage: [],
+	unique_insights: [],
+	blind_spots: [],
+});
 
 function trustedProjectConfig(config: object = {}): string {
 	const cwd = mkdtempSync(join(tmpdir(), "pi-fusion-test-"));
@@ -93,44 +143,16 @@ function trustedProjectConfig(config: object = {}): string {
 	return cwd;
 }
 
-function fauxUsage(overrides: Partial<Usage> = {}): Usage {
-	return {
-		input: 100,
-		output: 20,
-		cacheRead: 0,
-		cacheWrite: 0,
-		totalTokens: 120,
-		cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
-		...overrides,
-	};
-}
-
-/** Build an assistant reply with an explicit stop reason and usage for diagnostics tests. */
-function fauxReply(text: string, stopReason: AssistantMessage["stopReason"], usage: Usage = fauxUsage()): AssistantMessage {
-	return { ...fauxAssistantMessage(text, { stopReason }), usage };
-}
-
-/** Registry that dispatches through ModelRegistry.complete so replies control stopReason/usage. */
-function diagnosticsRegistry(models: Model<Api>[], replies: Map<string, () => AssistantMessage>) {
-	const calls: Array<{ model: string; systemPrompt: string; userText: string }> = [];
-	const registry = {
-		...registryFor(models),
-		async getApiKeyAndHeaders() {
-			return { ok: true, apiKey: "test" };
-		},
-		async complete(model: Model<Api>, context: { systemPrompt: string; messages: Array<{ content?: unknown }> }) {
-			const name = `${model.provider}/${model.id}`;
-			calls.push({
-				model: name,
-				systemPrompt: context.systemPrompt,
-				userText: String(context.messages[0]?.content ?? ""),
-			});
-			const reply = replies.get(name);
-			if (!reply) throw new Error(`no scripted reply for ${name}`);
-			return reply();
-		},
-	} as any;
-	return { registry, calls };
+async function withRunConfig(
+	config: object,
+	fn: (cwd: string) => Promise<void>,
+): Promise<void> {
+	const cwd = trustedProjectConfig(config);
+	try {
+		await withEmptyAgentDir(() => fn(cwd));
+	} finally {
+		rmSync(cwd, { recursive: true, force: true });
+	}
 }
 
 test("selection preview exposes named panel metadata from the shared boundary", async () => {
@@ -140,7 +162,7 @@ test("selection preview exposes named panel metadata from the shared boundary", 
 			panels: { quality: { models: ["named/ready"], judge: "named/ready" } },
 			defaultPanel: "quality",
 		},
-		registryFor([named]),
+		createFakeRegistry([named]),
 		undefined,
 		{},
 	);
@@ -164,7 +186,7 @@ test("one-shot named panel reasoning does not inherit a saved session profile", 
 				},
 			},
 		},
-		registryFor([named]),
+		createFakeRegistry([named]),
 		undefined,
 		{
 			panel_profile: "quality",
@@ -180,14 +202,7 @@ test("one-shot named panel reasoning does not inherit a saved session profile", 
 
 test("strict named panel failure is structured and performs no provider calls", async () => {
 	const locked = fakeModel("named", "locked");
-	let providerCalls = 0;
-	const registry = {
-		...registryFor([locked], new Set()),
-		async getApiKeyAndHeaders() {
-			providerCalls++;
-			return { ok: true, apiKey: "unused" };
-		},
-	} as any;
+	const registry = scriptedRegistry([locked], {}, new Set(["named/locked"]));
 
 	const result = await resolveFusionSelection(
 		{ panels: { quality: { models: ["named/locked"] } } },
@@ -200,7 +215,7 @@ test("strict named panel failure is structured and performs no provider calls", 
 	eq(result.result.details.status, "error", "failure is a Fusion error result");
 	eq(result.result.details.panel_profile, "quality", "failure identifies requested panel");
 	eq(result.result.details.responses, [], "failure has no model responses");
-	eq(providerCalls, 0, "strict failure makes no provider calls");
+	eq(registry.calls.length, 0, "strict failure makes no provider calls");
 });
 
 test("zero-auth default falls through to legacy with warnings and no auto substitution", async () => {
@@ -213,7 +228,7 @@ test("zero-auth default falls through to legacy with warnings and no auto substi
 			panels: { quality: { models: ["named/locked"] } },
 			defaultPanel: "quality",
 		},
-		registryFor([locked, legacy], new Set(["legacy/ready"])),
+		createFakeRegistry([locked, legacy], { unauthed: new Set(["named/locked"]) }),
 		undefined,
 		{},
 	);
@@ -247,56 +262,26 @@ test("panel reasoning support is resolved deterministically in panel order", () 
 });
 
 test("runFusion dispatches max per model and preserves warning order", async () => {
-	const unique = Math.random().toString(36).slice(2);
-	const provider = `fusion-max-${unique}`;
-	const registration = registerFauxProvider({
-		api: `fusion-max-api-${unique}`,
-		provider,
-		models: [
-			{ id: "panel-max", reasoning: true },
-			{ id: "panel-lower", reasoning: true },
-			{ id: "judge-max", reasoning: true },
-		],
-	});
-	const panelMax = registration.getModel("panel-max") as Model<Api>;
-	const panelLower = registration.getModel("panel-lower") as Model<Api>;
-	const judgeMax = registration.getModel("judge-max") as Model<Api>;
-	panelMax.thinkingLevelMap = { max: "max" };
-	panelLower.thinkingLevelMap = { xhigh: "xhigh" };
-	judgeMax.thinkingLevelMap = { max: "max" };
+	const provider = "fusion-max";
+	const panelMax = fakeModel(provider, "panel-max", { reasoning: true, thinkingLevelMap: { max: "max" } });
+	const panelLower = fakeModel(provider, "panel-lower", { reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } });
+	const judgeMax = fakeModel(provider, "judge-max", { reasoning: true, thinkingLevelMap: { max: "max" } });
 
 	const seen: Array<{ model: string; reasoning: ThinkingLevel | undefined }> = [];
-	const record = (text: string) => (
-		_context: unknown,
-		options: unknown,
-		_state: unknown,
-		model: Model<Api>,
-	) => {
-		const reasoning = (options as { reasoning?: ThinkingLevel } | undefined)?.reasoning;
-		seen.push({ model: model.id, reasoning });
-		return fauxAssistantMessage(text);
+	const record = (text: string): StreamHandler => (model, _context, options) => {
+		seen.push({ model: model.id, reasoning: options?.reasoning });
+		return reply(model, text);
 	};
-	registration.setResponses([
-		record("supported panel answer"),
-		record("lower-ceiling panel answer"),
-		record(JSON.stringify({
-			consensus: [],
-			contradictions: [],
-			partial_coverage: [],
-			unique_insights: [],
-			blind_spots: [],
-		})),
-	]);
-
-	const cwd = trustedProjectConfig();
-	const registry = {
-		...registryFor([panelMax, panelLower, judgeMax]),
-		async getApiKeyAndHeaders() {
-			return { ok: true, apiKey: "test" };
+	const registry = scriptedRegistry(
+		[panelMax, panelLower, judgeMax],
+		{
+			[`${provider}/panel-max`]: [record("supported panel answer")],
+			[`${provider}/panel-lower`]: [record("lower-ceiling panel answer")],
+			[`${provider}/judge-max`]: [record(JUDGE_JSON)],
 		},
-	} as any;
+	);
 
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -337,43 +322,27 @@ test("runFusion dispatches max per model and preserves warning order", async () 
 		eq(result.details.warnings, [
 			`Reasoning max is not supported by ${provider}/panel-lower; running that model without requested reasoning.`,
 		], "only the lower-ceiling panel warns");
-	} finally {
-		registration.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("single panel success skips unsupported max judge without warning", async () => {
-	const unique = Math.random().toString(36).slice(2);
-	const provider = `fusion-skip-${unique}`;
-	const registration = registerFauxProvider({
-		api: `fusion-skip-api-${unique}`,
-		provider,
-		models: [
-			{ id: "panel" },
-			{ id: "judge-lower", reasoning: true },
-		],
-	});
-	const panel = registration.getModel("panel") as Model<Api>;
-	const judge = registration.getModel("judge-lower") as Model<Api>;
-	judge.thinkingLevelMap = { xhigh: "xhigh" };
+	const provider = "fusion-skip";
+	const panel = fakeModel(provider, "panel");
+	const judge = fakeModel(provider, "judge-lower", { reasoning: true, thinkingLevelMap: { xhigh: "xhigh" } });
 	const seen: string[] = [];
-	registration.setResponses([
-		(_context, _options, _state, model) => {
-			seen.push(model.id);
-			return fauxAssistantMessage("only panel answer");
+	const registry = scriptedRegistry(
+		[panel, judge],
+		{
+			[`${provider}/panel`]: [
+				(model) => {
+					seen.push(model.id);
+					return reply(model, "only panel answer");
+				},
+			],
 		},
-	]);
+	);
 
-	const cwd = trustedProjectConfig();
-	const registry = {
-		...registryFor([panel, judge]),
-		async getApiKeyAndHeaders() {
-			return { ok: true, apiKey: "test" };
-		},
-	} as any;
-
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -396,44 +365,28 @@ test("single panel success skips unsupported max judge without warning", async (
 		if (!result.content[0]?.text.includes("only panel answer")) {
 			throw new Error("single unjudged panel answer must pass through the tool result");
 		}
-	} finally {
-		registration.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("runFusion surfaces judge JSON failure instead of silent ok analysis", async () => {
-	const unique = Math.random().toString(36).slice(2);
-	const provider = `fusion-judge-fail-${unique}`;
-	const registration = registerFauxProvider({
-		api: `fusion-judge-fail-api-${unique}`,
-		provider,
-		models: [
-			{ id: "panel-a" },
-			{ id: "panel-b" },
-			{ id: "judge" },
-		],
-	});
-	const panelA = registration.getModel("panel-a") as Model<Api>;
-	const panelB = registration.getModel("panel-b") as Model<Api>;
-	const judge = registration.getModel("judge") as Model<Api>;
-	registration.setResponses([
-		() => fauxAssistantMessage("first panel answer that is long enough to be excerpted in the tool result"),
-		() => fauxAssistantMessage("second panel answer that is long enough to be excerpted in the tool result"),
-		// The judge is retried once with a stricter prompt, so queue two non-JSON replies.
-		() => fauxAssistantMessage("the judge said words but not JSON"),
-		() => fauxAssistantMessage("still words, still not JSON"),
-	]);
-
-	const cwd = trustedProjectConfig();
-	const registry = {
-		...registryFor([panelA, panelB, judge]),
-		async getApiKeyAndHeaders() {
-			return { ok: true, apiKey: "test" };
+	const provider = "fusion-judge-fail";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge");
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("first panel answer that is long enough to be excerpted in the tool result")],
+			[`${provider}/panel-b`]: [textReply("second panel answer that is long enough to be excerpted in the tool result")],
+			// The judge is retried once with a stricter prompt, so script two non-JSON replies.
+			[`${provider}/judge`]: [
+				textReply("the judge said words but not JSON"),
+				textReply("still words, still not JSON"),
+			],
 		},
-	} as any;
+	);
 
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -460,56 +413,36 @@ test("runFusion surfaces judge JSON failure instead of silent ok analysis", asyn
 		if (!toolText.includes("excerpts")) throw new Error("expected excerpts in tool result");
 		if (!toolText.includes("failure_reason")) throw new Error("tool result should surface failure_reason");
 		eq(result.details.responses.length, 2, "details still keep full panel answers for /fusion-report");
-	} finally {
-		registration.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("judge retry keeps configured reasoning and carries the strict JSON instruction", async () => {
-	const unique = Math.random().toString(36).slice(2);
-	const provider = `fusion-judge-retry-${unique}`;
-	const registration = registerFauxProvider({
-		api: `fusion-judge-retry-api-${unique}`,
-		provider,
-		models: [
-			{ id: "panel-a" },
-			{ id: "panel-b" },
-			{ id: "judge", reasoning: true },
-		],
-	});
-	const panelA = registration.getModel("panel-a") as Model<Api>;
-	const panelB = registration.getModel("panel-b") as Model<Api>;
-	const judge = registration.getModel("judge") as Model<Api>;
-	judge.thinkingLevelMap = { high: "high" };
+	const provider = "fusion-judge-retry";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge", { reasoning: true, thinkingLevelMap: { high: "high" } });
 
 	const judgeCalls: Array<{ reasoning: ThinkingLevel | undefined; userText: string }> = [];
-	const recordJudge = (text: string) => (
-		context: { messages: Array<{ content: unknown }> },
-		options: unknown,
-	) => {
+	const recordJudge = (text: string): StreamHandler => (model, context, options) => {
 		judgeCalls.push({
-			reasoning: (options as { reasoning?: ThinkingLevel } | undefined)?.reasoning,
-			userText: String(context.messages[0]?.content ?? ""),
+			reasoning: options?.reasoning,
+			userText: String((context.messages[0] as { content?: unknown } | undefined)?.content ?? ""),
 		});
-		return fauxAssistantMessage(text);
+		return reply(model, text);
 	};
-	registration.setResponses([
-		() => fauxAssistantMessage("first panel answer"),
-		() => fauxAssistantMessage("second panel answer"),
-		recordJudge("I think they mostly agree."),
-		recordJudge(JSON.stringify({ consensus: ["both agree"] })),
-	] as any);
-
-	const cwd = trustedProjectConfig();
-	const registry = {
-		...registryFor([panelA, panelB, judge]),
-		async getApiKeyAndHeaders() {
-			return { ok: true, apiKey: "test" };
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("first panel answer")],
+			[`${provider}/panel-b`]: [textReply("second panel answer")],
+			[`${provider}/judge`]: [
+				recordJudge("I think they mostly agree."),
+				recordJudge(JSON.stringify({ consensus: ["both agree"] })),
+			],
 		},
-	} as any;
+	);
 
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -536,10 +469,7 @@ test("judge retry keeps configured reasoning and carries the strict JSON instruc
 		eq(result.details.analysis?.consensus, ["both agree"], "retry analysis is used");
 		eq(result.details.judge_reasoning, { requested: "high", effective: "high" }, "diagnostics match what was sent");
 		eq(result.details.failure_reason, undefined, "successful retry is not a failure");
-	} finally {
-		registration.unregister();
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("panel system prompt states the configured budget and asks for a concise lead", () => {
@@ -558,27 +488,21 @@ test("panel system prompt states the configured budget and asks for a concise le
 });
 
 test("panel prompt reflects the configured budget and successful responses carry numeric diagnostics", async () => {
-	const provider = `fusion-budget-${Math.random().toString(36).slice(2)}`;
+	const provider = "fusion-budget";
 	const panelA = fakeModel(provider, "panel-a");
 	const panelB = fakeModel(provider, "panel-b");
 	const judge = fakeModel(provider, "judge");
-	const judgeJson = JSON.stringify({
-		consensus: ["both agree"],
-		contradictions: [],
-		partial_coverage: [],
-		unique_insights: [],
-		blind_spots: [],
-	});
-	const panelAUsage = fauxUsage({ input: 111, output: 22, cacheRead: 3, cacheWrite: 4, totalTokens: 140 });
-	const replies = new Map<string, () => AssistantMessage>([
-		[`${provider}/panel-a`, () => fauxReply("panel a concise verdict", "stop", panelAUsage)],
-		[`${provider}/panel-b`, () => fauxReply("panel b concise verdict", "stop")],
-		[`${provider}/judge`, () => fauxReply(judgeJson, "stop")],
-	]);
-	const { registry, calls } = diagnosticsRegistry([panelA, panelB, judge], replies);
-	const cwd = trustedProjectConfig({ maxPanelOutputTokens: 8192 });
+	const panelAUsage = createFakeUsage({ input: 111, output: 22, cacheRead: 3, cacheWrite: 4, totalTokens: 140 });
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("panel a concise verdict", "stop", panelAUsage)],
+			[`${provider}/panel-b`]: [textReply("panel b concise verdict")],
+			[`${provider}/judge`]: [textReply(JUDGE_JSON)],
+		},
+	);
 
-	try {
+	await withRunConfig({ maxPanelOutputTokens: 8192 }, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -591,15 +515,17 @@ test("panel prompt reflects the configured budget and successful responses carry
 			undefined,
 		);
 
-		const panelCalls = calls.filter((c) => c.model !== `${provider}/judge`);
+		const panelCalls = registry.calls.filter((c) => c.model.id !== "judge");
 		eq(panelCalls.length, 2, "each panelist is called exactly once (no added retry)");
-		eq(calls.length, 3, "one judge call and no extra model calls");
+		eq(registry.calls.length, 3, "one judge call and no extra model calls");
 		for (const call of panelCalls) {
-			if (!call.systemPrompt.includes("8192")) throw new Error(`panel prompt missing configured budget: ${call.systemPrompt}`);
-			if (!/verdict or direct answer/i.test(call.systemPrompt)) throw new Error("panel prompt must lead with a verdict/direct answer");
+			const systemPrompt = call.context.systemPrompt ?? "";
+			if (!systemPrompt.includes("8192")) throw new Error(`panel prompt missing configured budget: ${systemPrompt}`);
+			if (!/verdict or direct answer/i.test(systemPrompt)) throw new Error("panel prompt must lead with a verdict/direct answer");
 		}
-		const judgeCall = calls.find((c) => c.model === `${provider}/judge`);
-		if (judgeCall?.userText.includes("INCOMPLETE")) throw new Error("complete responses must not be flagged incomplete");
+		const judgeCall = registry.calls.find((c) => c.model.id === "judge");
+		const judgeUserText = String((judgeCall?.context.messages[0] as { content?: unknown } | undefined)?.content ?? "");
+		if (judgeUserText.includes("INCOMPLETE")) throw new Error("complete responses must not be flagged incomplete");
 
 		eq(result.details.responses[0]?.content, "panel a concise verdict", "successful text is retained");
 		eq(result.details.responses[0]?.diagnostics, {
@@ -610,34 +536,26 @@ test("panel prompt reflects the configured budget and successful responses carry
 		const toolText = result.content[0]?.text ?? "";
 		if (!toolText.includes('"diagnostics"')) throw new Error("tool result should surface diagnostics");
 		if (!toolText.includes('"truncated": false')) throw new Error("tool result should surface the truncated flag");
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("length-capped partial text is retained and flagged to the judge without extra calls", async () => {
-	const provider = `fusion-truncated-${Math.random().toString(36).slice(2)}`;
+	const provider = "fusion-truncated";
 	const panelA = fakeModel(provider, "panel-a");
 	const panelB = fakeModel(provider, "panel-b");
 	const judge = fakeModel(provider, "judge");
 	const partialA = "Panel A begins an answer but runs out of budget mid-";
 	const partialB = "Panel B also runs out before finishing its";
-	const judgeJson = JSON.stringify({
-		consensus: ["agree on the visible part"],
-		contradictions: [],
-		partial_coverage: [],
-		unique_insights: [],
-		blind_spots: [],
-	});
-	const replies = new Map<string, () => AssistantMessage>([
-		[`${provider}/panel-a`, () => fauxReply(partialA, "length")],
-		[`${provider}/panel-b`, () => fauxReply(partialB, "length")],
-		[`${provider}/judge`, () => fauxReply(judgeJson, "stop")],
-	]);
-	const { registry, calls } = diagnosticsRegistry([panelA, panelB, judge], replies);
-	const cwd = trustedProjectConfig();
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply(partialA, "length")],
+			[`${provider}/panel-b`]: [textReply(partialB, "length")],
+			[`${provider}/judge`]: [textReply(JUDGE_JSON)],
+		},
+	);
 
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -650,35 +568,35 @@ test("length-capped partial text is retained and flagged to the judge without ex
 			undefined,
 		);
 
-		eq(calls.length, 3, "no retry or extra model call for truncated responses");
+		eq(registry.calls.length, 3, "no retry or extra model call for truncated responses");
 		eq(result.details.responses.map((r) => r.content), [partialA, partialB], "partial text is preserved verbatim");
 		eq(result.details.responses.map((r) => r.diagnostics?.truncated), [true, true], "both truncations are flagged");
 		eq(result.details.responses.map((r) => r.diagnostics?.stop_reason), ["length", "length"], "stop reason is preserved");
 
-		const judgeCall = calls.find((c) => c.model === `${provider}/judge`);
-		if (!judgeCall?.userText.includes("INCOMPLETE")) throw new Error("judge input must mark truncated responses as incomplete");
-		if (!judgeCall.userText.includes(partialA) || !judgeCall.userText.includes(partialB)) {
+		const judgeCall = registry.calls.find((c) => c.model.id === "judge");
+		const judgeUserText = String((judgeCall?.context.messages[0] as { content?: unknown } | undefined)?.content ?? "");
+		if (!judgeUserText.includes("INCOMPLETE")) throw new Error("judge input must mark truncated responses as incomplete");
+		if (!judgeUserText.includes(partialA) || !judgeUserText.includes(partialB)) {
 			throw new Error("judge input must keep the partial text");
 		}
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
 });
 
 test("a length stop with empty text still exposes stop reason and usage as a failure", async () => {
-	const provider = `fusion-empty-length-${Math.random().toString(36).slice(2)}`;
+	const provider = "fusion-empty-length";
 	const panelA = fakeModel(provider, "panel-a");
 	const panelB = fakeModel(provider, "panel-b");
 	const judge = fakeModel(provider, "judge");
-	const emptyUsage = fauxUsage({ input: 500, output: 2048, totalTokens: 2548 });
-	const replies = new Map<string, () => AssistantMessage>([
-		[`${provider}/panel-a`, () => fauxReply("", "length", emptyUsage)],
-		[`${provider}/panel-b`, () => fauxReply("panel b real answer", "stop")],
-	]);
-	const { registry, calls } = diagnosticsRegistry([panelA, panelB, judge], replies);
-	const cwd = trustedProjectConfig();
+	const emptyUsage = createFakeUsage({ input: 500, output: 2048, totalTokens: 2548 });
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("", "length", emptyUsage)],
+			[`${provider}/panel-b`]: [textReply("panel b real answer")],
+		},
+	);
 
-	try {
+	await withRunConfig({}, async (cwd) => {
 		const result = await runFusion(
 			cwd,
 			registry,
@@ -691,7 +609,7 @@ test("a length stop with empty text still exposes stop reason and usage as a fai
 			undefined,
 		);
 
-		eq(calls.length, 2, "single success skips the judge with no extra call");
+		eq(registry.calls.length, 2, "single success skips the judge with no extra call");
 		eq(result.details.status, "ok", "one usable answer keeps the run ok");
 		eq(result.details.responses.map((r) => r.content), ["panel b real answer"], "only the usable answer reaches responses");
 		eq(result.details.failed_models?.length, 1, "the empty length response is a failure");
@@ -701,7 +619,246 @@ test("a length stop with empty text still exposes stop reason and usage as a fai
 			truncated: true,
 			usage: { input: 500, output: 2048, cache_read: 0, cache_write: 0, total: 2548 },
 		}, "empty failure still exposes stop reason and numeric usage");
-	} finally {
-		rmSync(cwd, { recursive: true, force: true });
-	}
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Wave 2: stream options, usage rollup, hard-failure isError, judge truncation
+// ---------------------------------------------------------------------------
+
+test("runFusion passes reasoning and cacheRetention none through streamSimple for panel and judge", async () => {
+	const provider = "fusion-options";
+	const panelA = fakeModel(provider, "panel-a", { reasoning: true, thinkingLevelMap: { high: "high" } });
+	const panelB = fakeModel(provider, "panel-b", { reasoning: true, thinkingLevelMap: { high: "high" } });
+	const judge = fakeModel(provider, "judge", { reasoning: true, thinkingLevelMap: { high: "high" } });
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("answer a")],
+			[`${provider}/panel-b`]: [textReply("answer b")],
+			[`${provider}/judge`]: [textReply(JUDGE_JSON)],
+		},
+	);
+
+	await withRunConfig({}, async (cwd) => {
+		await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{
+				analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`],
+				model: `${provider}/judge`,
+				panel_reasoning: "high",
+				judge_reasoning: "high",
+			},
+			{} as any,
+			false,
+			undefined,
+		);
+
+		eq(registry.calls.length, 3, "two panel calls and one judge call");
+		for (const call of registry.calls) {
+			eq(call.options?.reasoning, "high", `${call.model.id} receives requested reasoning`);
+			eq(call.options?.cacheRetention, "none", `${call.model.id} disables prompt cache retention`);
+		}
+	});
+});
+
+test("runFusion aggregates usage across panel and judge attempts without leaking rawUsage", async () => {
+	const provider = "fusion-usage";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const panelC = fakeModel(provider, "panel-c");
+	const judge = fakeModel(provider, "judge");
+	const usageFor = (input: number, output: number, totalTokens: number, costIn: number, costOut: number, costTotal: number) =>
+		createFakeUsage({
+			input,
+			output,
+			totalTokens,
+			cost: { input: costIn, output: costOut, cacheRead: 0, cacheWrite: 0, total: costTotal },
+		});
+	const registry = scriptedRegistry(
+		[panelA, panelB, panelC, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("answer a", "stop", usageFor(10, 5, 15, 1, 2, 3))],
+			[`${provider}/panel-b`]: [textReply("answer b", "stop", usageFor(20, 6, 26, 2, 3, 5))],
+			// Failed panelist (empty length stop) still carries usage that must be rolled up.
+			[`${provider}/panel-c`]: [textReply("", "length", usageFor(30, 7, 37, 3, 4, 7))],
+			[`${provider}/judge`]: [
+				textReply("not json yet", "stop", usageFor(40, 8, 48, 4, 5, 9)),
+				textReply(JUDGE_JSON, "stop", usageFor(50, 9, 59, 5, 6, 11)),
+			],
+		},
+	);
+
+	await withRunConfig({}, async (cwd) => {
+		const result = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{
+				analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`, `${provider}/panel-c`],
+				model: `${provider}/judge`,
+			},
+			{} as any,
+			false,
+			undefined,
+		);
+
+		eq(result.details.status, "ok", "two successful panelists keep the run ok");
+		eq(result.details.failed_models?.map((f) => f.model), [`${provider}/panel-c`], "empty length panelist is failed");
+		eq(result.usage, {
+			input: 150,
+			output: 35,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 185,
+			cost: { input: 15, output: 20, cacheRead: 0, cacheWrite: 0, total: 35 },
+		}, "usage sums panel (including failed) and both judge attempts with cost");
+		if ("rawUsage" in (result.details.responses[0] as object)) {
+			throw new Error("rawUsage must not leak onto successful responses");
+		}
+		if ("rawUsage" in (result.details.failed_models?.[0] as object)) {
+			throw new Error("rawUsage must not leak onto failed models");
+		}
+		if (JSON.stringify(result.details).includes("rawUsage")) {
+			throw new Error("serialized details must not contain rawUsage");
+		}
+	});
+});
+
+test("runFusion sets isError on hard failures and omits it when status is ok", async () => {
+	await withRunConfig({}, async (cwd) => {
+		const provider = "fusion-isfail";
+		const panelA = fakeModel(provider, "panel-a");
+		const panelB = fakeModel(provider, "panel-b");
+		const judge = fakeModel(provider, "judge");
+		const failedRegistry = scriptedRegistry(
+			[panelA, panelB, judge],
+			{
+				[`${provider}/panel-a`]: [textReply("", "stop")],
+				[`${provider}/panel-b`]: [textReply("", "stop")],
+			},
+		);
+		const failed = await runFusion(
+			cwd,
+			failedRegistry,
+			undefined,
+			"compare",
+			true,
+			{ analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`], model: `${provider}/judge` },
+			{} as any,
+			false,
+			undefined,
+		);
+		eq(failed.details.status, "error", "all-panel failure is an error result");
+		eq(failed.details.failure_reason, "all_panels_failed", "all-panel failure is classified");
+		eq(failed.isError, true, "all-panel failure marks the tool call as failed");
+		eq(failed.usage, {
+			input: 200,
+			output: 40,
+			cacheRead: 0,
+			cacheWrite: 0,
+			totalTokens: 240,
+			cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0, total: 0 },
+		}, "all-panel failure still accounts for partial spend");
+	});
+
+	await withRunConfig({ panels: { quality: { models: ["locked/x"] } } }, async (cwd) => {
+		const locked = fakeModel("locked", "x");
+		const registry = scriptedRegistry([locked], {}, new Set(["locked/x"]));
+		const strictFailure = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{ panel_profile: "quality" },
+			{} as any,
+			false,
+			undefined,
+		);
+		eq(strictFailure.details.status, "error", "strict named panel failure is an error result");
+		eq(strictFailure.details.panel_profile, "quality", "strict failure identifies the panel");
+		eq(strictFailure.isError, true, "strict named panel failure marks the tool call as failed");
+		eq(registry.calls.length, 0, "strict failure makes no provider calls");
+	});
+
+	await withRunConfig({}, async (cwd) => {
+		const provider = "fusion-isok";
+		const panelA = fakeModel(provider, "panel-a");
+		const panelB = fakeModel(provider, "panel-b");
+		const judge = fakeModel(provider, "judge");
+		const registry = scriptedRegistry(
+			[panelA, panelB, judge],
+			{
+				[`${provider}/panel-a`]: [textReply("answer a")],
+				[`${provider}/panel-b`]: [textReply("answer b")],
+				[`${provider}/judge`]: [textReply(JUDGE_JSON)],
+			},
+		);
+		const ok = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{ analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`], model: `${provider}/judge` },
+			{} as any,
+			false,
+			undefined,
+		);
+		eq(ok.details.status, "ok", "successful run is ok");
+		eq(ok.isError, undefined, "ok result omits isError");
+		if ("isError" in ok) throw new Error("ok result must not carry isError");
+	});
+});
+
+test("judge stopping on length surfaces judge diagnostics and a truncation warning", async () => {
+	const provider = "fusion-judge-truncated";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge");
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("panel a answer")],
+			[`${provider}/panel-b`]: [textReply("panel b answer")],
+			[`${provider}/judge`]: [
+				textReply('{"consensus": [', "length", createFakeUsage({ input: 40, output: 1024, totalTokens: 1064 })),
+				textReply('{"consensus": [', "length", createFakeUsage({ input: 60, output: 1024, totalTokens: 1084 })),
+			],
+		},
+	);
+
+	await withRunConfig({}, async (cwd) => {
+		const result = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{ analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`], model: `${provider}/judge` },
+			{} as any,
+			false,
+			undefined,
+		);
+
+		eq(result.details.status, "ok", "panel success keeps the run ok");
+		eq(result.details.analysis, undefined, "truncated judge has no analysis");
+		eq(result.details.failure_reason, "unexpected_error", "judge truncation is classified");
+		eq(result.details.judge_diagnostics, {
+			stop_reason: "length",
+			truncated: true,
+			usage: { input: 60, output: 1024, cache_read: 0, cache_write: 0, total: 1084 },
+		}, "judge diagnostics expose the truncation");
+		if (!result.details.warnings?.some((w) => w.includes("output-token limit") && w.includes("incomplete JSON"))) {
+			throw new Error(`expected truncation-specific judge warning: ${result.details.warnings?.join("; ")}`);
+		}
+		eq(registry.calls.length, 4, "two panel calls plus two judge attempts");
+	});
 });

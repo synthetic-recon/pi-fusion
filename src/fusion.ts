@@ -4,28 +4,17 @@
 
 import type { Api, Model } from "@earendil-works/pi-ai";
 import type { ExtensionContext, ModelRegistry } from "@earendil-works/pi-coding-agent";
-import {
-	loadConfig,
-	PANEL_CONCURRENCY,
-	resolveEffectiveConfig,
-	type ResolvedFusionConfig,
-} from "./config.ts";
+import { loadConfig, PANEL_CONCURRENCY, type ResolvedFusionConfig } from "./config.ts";
 import { buildFusionTaskText } from "./context.ts";
+import { compactFusionToolText } from "./format.ts";
 import {
-	callModelText,
-	callModelWithTools,
-	getPanelDiagnostics,
-	getTextContent,
+	executeJudgeAnalysis,
+	executePanelModel,
 	resolveModelReasoning,
+	sumUsage,
+	type JudgeAnalysisResult,
 } from "./llm.ts";
-import {
-	modelDisplay,
-	PanelSelectionError,
-	type ResolveCandidate,
-	resolvePanelAndJudge,
-	type ResolveResult,
-} from "./models.ts";
-import { buildPanelSystemPrompt, JUDGE_SYSTEM_PROMPT, truncateForJudge } from "./prompts.ts";
+import { modelDisplay, resolveFusionPlan, type ResolveResult } from "./selection.ts";
 import {
 	clampMaxToolCalls,
 	isMutatingSelection,
@@ -34,7 +23,6 @@ import {
 	selectionLabel,
 	selectionToNames,
 } from "./tools.ts";
-import { extractJson, mapWithConcurrencyLimit, truncateToBytes } from "./utils.ts";
 import type {
 	FusionAnalysis,
 	FusionConfig,
@@ -42,14 +30,14 @@ import type {
 	FusionOptions,
 	FusionResult,
 	PanelResult,
-	PanelResponseDiagnostics,
-	PanelToolUsage,
 	ThinkingLevel,
 	ToolSelection,
+	Usage,
 } from "./types.ts";
+import { mapWithConcurrencyLimit } from "./utils.ts";
 
-/** Short excerpt budget for the tool result (full text stays on `details` for /fusion-report). */
-const TOOL_RESULT_EXCERPT_BYTES = 480;
+export { compactFusionToolText } from "./format.ts";
+export { emptyPanelError } from "./llm.ts";
 
 const ANALYSIS_KEYS = ["consensus", "contradictions", "partial_coverage", "unique_insights", "blind_spots"] as const;
 
@@ -78,44 +66,13 @@ export function parseFusionAnalysis(value: unknown): FusionAnalysis | undefined 
 	};
 }
 
-/** Tool-visible payload: analysis + short excerpts. Full panel/judge text stays on `details`. */
-export function compactFusionToolText(details: FusionDetails): string {
-	const passThroughSingle = details.responses.length === 1 && !details.analysis;
-	return JSON.stringify(
-		{
-			status: details.status,
-			analysis: details.analysis,
-			excerpts: details.responses.map((r) => ({
-				model: r.model,
-				excerpt: passThroughSingle ? r.content : truncateToBytes(r.content, TOOL_RESULT_EXCERPT_BYTES, "…"),
-				...(r.tools ? { tools: r.tools } : {}),
-				...(r.diagnostics ? { diagnostics: r.diagnostics } : {}),
-			})),
-			...(details.failed_models ? { failed_models: details.failed_models } : {}),
-			panel_models: details.panel_models,
-			judge_model: details.judge_model,
-			...(details.panel_profile ? { panel_profile: details.panel_profile } : {}),
-			...(details.warnings ? { warnings: details.warnings } : {}),
-			...(details.error ? { error: details.error } : {}),
-			...(details.failure_reason ? { failure_reason: details.failure_reason } : {}),
-		},
-		null,
-		2,
-	);
-}
-
-function fusionToolResult(details: FusionDetails): FusionResult {
-	return { content: [{ type: "text", text: compactFusionToolText(details) }], details };
-}
-
-/**
- * Classify a panel's final text. Blank output (a model that gathered tools but never
- * produced an answer, or hit the loop guard / token budget with nothing to show) is a
- * FAILURE, not a successful-but-empty response — so the judge only synthesizes real answers.
- */
-export function emptyPanelError(content: string, capped: boolean): string | undefined {
-	if (content.trim()) return undefined;
-	return capped ? "no text answer (tool-call budget or loop guard hit)" : "empty response";
+function fusionToolResult(details: FusionDetails, usage?: Usage): FusionResult {
+	return {
+		content: [{ type: "text", text: compactFusionToolText(details) }],
+		details,
+		...(usage ? { usage } : {}),
+		...(details.status === "error" ? { isError: true } : {}),
+	};
 }
 
 export interface PanelReasoningPlan {
@@ -154,87 +111,9 @@ export async function resolveFusionSelection(
 	currentModel: Model<Api> | undefined,
 	overrides: FusionOptions,
 ): Promise<FusionSelectionResult> {
-	const explicitProfile = overrides.panel_profile;
-	// A one-shot named panel owns its model, judge, and reasoning snapshot. Keep
-	// shared runtime overrides, but do not let a previously saved session profile's
-	// reasoning leak into the explicit selection.
-	const effectiveOverrides = explicitProfile
-		? { ...overrides, panel_reasoning: undefined, judge_reasoning: undefined }
-		: overrides;
-	const effective = resolveEffectiveConfig(rawConfig, effectiveOverrides, explicitProfile);
-	if (!effective.ok) {
-		return selectionFailure(effective.error.message, effective.error.panelName, effective.warnings);
-	}
-
-	// Only a valid named default needs a separately normalized legacy fallback.
-	// Explicit profiles fail closed, and legacy selections can reuse their result.
-	let legacyResult: ReturnType<typeof resolveEffectiveConfig> = effective;
-	if (effective.source === "default") {
-		const legacyRaw = { ...rawConfig };
-		delete legacyRaw.defaultPanel;
-		legacyResult = resolveEffectiveConfig(legacyRaw, overrides);
-	}
-	if (!legacyResult.ok) {
-		return selectionFailure(legacyResult.error.message, legacyResult.error.panelName, legacyResult.warnings);
-	}
-	const legacy = legacyResult;
-
-	const candidates: ResolveCandidate[] = [];
-	if (explicitProfile) {
-		candidates.push({
-			source: "explicit",
-			profileName: effective.profileName,
-			panel: effective.config.panel ?? [],
-			judge: effective.config.judge,
-			maxPanelModels: effective.config.maxPanelModels,
-			strict: true,
-		});
-	} else {
-		if (overrides.analysis_models?.length) {
-			candidates.push({
-				source: "session",
-				panel: overrides.analysis_models,
-				judge: overrides.model ?? overrides.judge_model,
-				maxPanelModels: 8,
-			});
-		}
-		if (effective.source === "default") {
-			candidates.push({
-				source: "default",
-				profileName: effective.profileName,
-				panel: effective.config.panel ?? [],
-				judge: effective.config.judge,
-				maxPanelModels: effective.config.maxPanelModels,
-			});
-		}
-		if (legacy.config.panel?.length) {
-			candidates.push({
-				source: "legacy",
-				panel: legacy.config.panel,
-				judge: legacy.config.judge,
-				maxPanelModels: legacy.config.maxPanelModels,
-			});
-		}
-	}
-
-	try {
-		const resolution = await resolvePanelAndJudge(registry, {
-			candidates,
-			autoJudge: legacy.config.judge,
-			autoMaxPanelModels: legacy.config.maxPanelModels,
-			currentModel,
-			warnings: effective.warnings,
-		});
-		const config = resolution.source === "explicit" || resolution.source === "default"
-			? effective.config
-			: legacy.config;
-		return { ok: true, config, resolution };
-	} catch (error) {
-		if (error instanceof PanelSelectionError) {
-			return selectionFailure(error.message, error.profileName, error.warnings);
-		}
-		throw error;
-	}
+	const plan = await resolveFusionPlan(rawConfig, registry, currentModel, overrides);
+	if (!plan.ok) return selectionFailure(plan.error, plan.profileName, plan.warnings);
+	return { ok: true, config: plan.config, resolution: plan.resolution };
 }
 
 function selectionFailure(message: string, profileName: string | undefined, warnings: string[]): FusionSelectionResult {
@@ -331,45 +210,20 @@ export async function runFusion(
 	});
 
 	// Run panel (serialized when mutating tools are active).
-	const panelSystemPrompt = buildPanelSystemPrompt(maxPanelOutputTokens, toolsEnabled);
 	const rawPanelResults = await mapWithConcurrencyLimit(panel, panelConcurrency, async (model): Promise<PanelResult> => {
-		const base = { model: modelDisplay(model), provider: model.provider, id: model.id };
-		const effectiveReasoning = panelReasoning.effective[base.model] ?? undefined;
-		try {
-			let content: string;
-			let tools: PanelToolUsage | undefined;
-			let diagnostics: PanelResponseDiagnostics;
-			if (toolsEnabled) {
-				const result = await callModelWithTools(
-					registry,
-					model,
-					panelSystemPrompt,
-					taskText,
-					maxPanelOutputTokens,
-					temperature,
-					signal,
-					toolDefs,
-					maxToolCalls,
-					ctx,
-					undefined,
-					effectiveReasoning,
-				);
-				content = getTextContent(result.message);
-				diagnostics = getPanelDiagnostics(result.message);
-				tools = { turns: result.turns, tool_calls: result.toolCalls, capped: result.cappedOut };
-			} else {
-				const response = await callModelText(registry, model, panelSystemPrompt, taskText, maxPanelOutputTokens, temperature, signal, effectiveReasoning);
-				content = getTextContent(response);
-				diagnostics = getPanelDiagnostics(response);
-			}
-			// Empty output is a failure, not a blank "success" — keep it out of the judge.
-			// Partial text from a length-capped response is kept verbatim and flagged separately.
-			const error = emptyPanelError(content, tools?.capped ?? false);
-			return { ...base, content: error ? "" : content, diagnostics, ...(error ? { error } : {}), ...(tools ? { tools } : {}) };
-		} catch (err) {
-			const message = err instanceof Error ? err.message : String(err);
-			return { ...base, content: "", error: message };
-		}
+		const effectiveReasoning = panelReasoning.effective[modelDisplay(model)] ?? undefined;
+		return executePanelModel({
+			registry,
+			model,
+			taskText,
+			maxOutputTokens: maxPanelOutputTokens,
+			temperature,
+			signal,
+			reasoning: effectiveReasoning,
+			toolDefs,
+			maxToolCalls,
+			ctx,
+		});
 	});
 
 	const successful = rawPanelResults.filter((r): r is PanelResult & { error: undefined } => !r.error);
@@ -388,7 +242,8 @@ export async function runFusion(
 			error: "all panel models failed",
 			failure_reason: classifyAllPanelFailure(failed),
 		};
-		return fusionToolResult(details);
+		const totalUsage = sumUsage(rawPanelResults.map((r) => r.rawUsage));
+		return fusionToolResult(details, totalUsage);
 	}
 
 	onUpdate?.({
@@ -407,6 +262,7 @@ export async function runFusion(
 	let analysis: FusionAnalysis | undefined;
 	let judgeFailureReason: FusionDetails["failure_reason"];
 	let judgeReasoningDetails: FusionDetails["judge_reasoning"];
+	let judgeOutcome: JudgeAnalysisResult | undefined;
 	if (successful.length >= 2) {
 		const judgeReasoning = resolveModelReasoning(judge, requestedJudgeReasoning);
 		if (judgeReasoning.warning) warnings.push(judgeReasoning.warning);
@@ -416,44 +272,20 @@ export async function runFusion(
 				effective: judgeReasoning.effective ?? null,
 			};
 		}
-		// Run judge.
-		const judgeBudgetPerResponse = Math.max(
-			1024,
-			Math.floor(judge.contextWindow / Math.max(successful.length * 2, 8)),
-		);
-		const judgeUserText =
-			`Task:\n${taskText}\n\n` +
-			successful
-				.map((r) => {
-					// A length-capped panelist is cut off mid-answer; tell the judge so it does not
-					// read the partial text as a complete position. Other truncation (judge context
-					// window) is still marked by truncateForJudge below.
-					const incomplete = r.diagnostics?.truncated
-						? "[panelist stopped at its output-token limit: this response is INCOMPLETE and may be cut off mid-thought — do not treat it as a finished answer]\n"
-						: "";
-					return `--- Response from ${r.model} ---\n${incomplete}${truncateForJudge(r.content, judgeBudgetPerResponse)}`;
-				})
-				.join("\n\n");
-
-		try {
-			analysis = await runJudgeAnalysis(
-				registry,
-				judge,
-				judgeUserText,
-				maxCompletionTokens,
-				temperature,
-				signal,
-				judgeReasoning.effective,
-			);
-			if (!analysis) {
-				warnings.push("Judge returned unparseable JSON; analysis is unavailable. Use /fusion-report for raw panel text.");
-				judgeFailureReason = "unexpected_error";
-			}
-		} catch (err) {
-			console.error("[pi-fusion] judge failed:", err);
-			warnings.push("Judge call failed; analysis is unavailable. Use /fusion-report for raw panel text.");
-			judgeFailureReason = "unexpected_error";
-		}
+		judgeOutcome = await executeJudgeAnalysis({
+			registry,
+			judge,
+			taskText,
+			responses: successful,
+			maxCompletionTokens,
+			temperature,
+			signal,
+			reasoning: judgeReasoning.effective,
+			parseAnalysis: parseFusionAnalysis,
+		});
+		analysis = judgeOutcome.analysis;
+		if (judgeOutcome.warning) warnings.push(judgeOutcome.warning);
+		judgeFailureReason = judgeOutcome.failureReason;
 	}
 
 	const details: FusionDetails = {
@@ -468,6 +300,7 @@ export async function runFusion(
 		...(profileName ? { panel_profile: profileName } : {}),
 		...(panelReasoningDetails ? { panel_reasoning: panelReasoningDetails } : {}),
 		...(judgeReasoningDetails ? { judge_reasoning: judgeReasoningDetails } : {}),
+		...(judgeOutcome?.diagnostics ? { judge_diagnostics: judgeOutcome.diagnostics } : {}),
 		...(toolsEnabled
 			? { panel_tools: { mode: selectionLabel(toolSelection), max_tool_calls: maxToolCalls, serialized: mutating } }
 			: {}),
@@ -475,41 +308,8 @@ export async function runFusion(
 		...(judgeFailureReason ? { failure_reason: judgeFailureReason } : {}),
 	};
 
-	return fusionToolResult(details);
-}
-
-const JUDGE_RETRY_SYSTEM_PROMPT = `${JUDGE_SYSTEM_PROMPT}
-
-CRITICAL: Output must be exactly one JSON object and nothing else — no markdown fences, no commentary, no text before or after the JSON.`;
-
-async function runJudgeAnalysis(
-	registry: ModelRegistry,
-	judge: Model<Api>,
-	judgeUserText: string,
-	maxCompletionTokens: number,
-	temperature: number,
-	signal: AbortSignal | undefined,
-	reasoning?: ThinkingLevel,
-): Promise<FusionAnalysis | undefined> {
-	// Both attempts keep the resolved judge reasoning so judge_reasoning diagnostics stay truthful.
-	for (const systemPrompt of [JUDGE_SYSTEM_PROMPT, JUDGE_RETRY_SYSTEM_PROMPT]) {
-		// Some providers (e.g. cursor-agent) run behind a hosted agent backend that
-		// replaces the client-supplied system prompt, so the JSON contract must
-		// also travel in the user message to reach the model reliably.
-		const judgeResponse = await callModelText(
-			registry,
-			judge,
-			systemPrompt,
-			`${systemPrompt}\n\n${judgeUserText}`,
-			maxCompletionTokens,
-			temperature,
-			signal,
-			reasoning,
-		);
-		const analysis = parseFusionAnalysis(extractJson(getTextContent(judgeResponse)));
-		if (analysis) return analysis;
-	}
-	return undefined;
+	const totalUsage = sumUsage([...rawPanelResults.map((r) => r.rawUsage), judgeOutcome?.rawUsage]);
+	return fusionToolResult(details, totalUsage);
 }
 
 function classifyAllPanelFailure(failed: PanelResult[]): FusionDetails["failure_reason"] {
