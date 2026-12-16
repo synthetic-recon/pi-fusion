@@ -15,11 +15,23 @@ import {
 	SelectList,
 	Spacer,
 	Text,
+	type TuiMouseEvent,
 } from "@earendil-works/pi-tui";
 import { MAX_PANEL_MODELS_HARD_LIMIT, THINKING_LEVELS } from "./config.ts";
 import { modelDisplay } from "./models.ts";
 import { clampMaxToolCalls, isMutatingSelection } from "./tools.ts";
-import type { Api, FooterDisplay, Model, ThinkingLevel, ToolMode } from "./types.ts";
+import type {
+	Api,
+	FooterDisplay,
+	FusionMode,
+	FusionSetupProfile,
+	FusionSetupState,
+	Model,
+	ThinkingLevel,
+	ToolMode,
+} from "./types.ts";
+
+export type { FusionMode, FusionSetupProfile, FusionSetupState };
 
 const TOOL_MODE_CYCLE: ToolMode[] = ["none", "readonly", "all"];
 const FOOTER_DISPLAY_CYCLE: FooterDisplay[] = ["full", "compact", "off"];
@@ -32,36 +44,6 @@ interface ModelInfo {
 	name: string;
 }
 
-export type FusionMode = "available" | "forced" | "off";
-
-export interface FusionSetupProfile {
-	selectedIds: string[];
-	judgeId: string | undefined;
-	panelReasoning?: ThinkingLevel;
-	judgeReasoning?: ThinkingLevel;
-}
-
-export interface FusionSetupState {
-	selectedIds: Set<string>;
-	judgeId: string | undefined;
-	/** Source named panel while profile-owned values still match its snapshot. */
-	profileName?: string;
-	/** Authed named-panel snapshots available to the setup picker. */
-	profiles?: Record<string, FusionSetupProfile>;
-	panelReasoning?: ThinkingLevel;
-	judgeReasoning?: ThinkingLevel;
-	/** Legacy boolean: true => forced, false/undefined => available. */
-	enabled?: boolean;
-	mode?: FusionMode;
-	/** Panel tool mode for this session ("none" | "readonly" | "all"). */
-	panelTools?: ToolMode;
-	/** Max tool-call steps per panel model (1–100). */
-	maxToolCalls?: number;
-	/** Whether the user consented to mutating panel tools this session. */
-	toolsConsented?: boolean;
-	/** Fusion status verbosity for this session. */
-	footerDisplay?: FooterDisplay;
-}
 
 /** Copy a configured named panel into detached session/setup state. */
 export function applySetupProfile(state: FusionSetupState, profileName: string): void {
@@ -139,6 +121,59 @@ export function modelBadges(isPanel: boolean, isJudge: boolean): string {
 	return parts.join("  ");
 }
 
+/** Custom TUI components only run in interactive TUI mode (RPC sets hasUI too). */
+export function canUseSetupCustomUi(ctx: { hasUI?: boolean; mode?: ExtensionContext["mode"] }): boolean {
+	return ctx.hasUI === true && (ctx.mode === undefined || ctx.mode === "tui");
+}
+
+/** Clone initial setup state into editable picker state without dropping mode flags. */
+export function cloneSetupState(initial: FusionSetupState): FusionSetupState {
+	return {
+		selectedIds: new Set(initial.selectedIds),
+		judgeId: initial.judgeId,
+		profileName: initial.profileName,
+		profiles: initial.profiles,
+		panelReasoning: initial.panelReasoning,
+		judgeReasoning: initial.judgeReasoning,
+		enabled: initial.enabled ?? false,
+		mode: initial.mode,
+		panelTools: initial.panelTools ?? "none",
+		panelToolsExplicit: initial.panelToolsExplicit,
+		maxToolCalls: clampMaxToolCalls(initial.maxToolCalls),
+		toolsConsented: initial.toolsConsented ?? false,
+		footerDisplay: initial.footerDisplay ?? "full",
+	};
+}
+
+/** Snapshot editable setup state for persistence when the user confirms. */
+export function snapshotSetupState(state: FusionSetupState): FusionSetupState {
+	return {
+		selectedIds: new Set(state.selectedIds),
+		judgeId: state.judgeId,
+		profileName: state.profileName,
+		profiles: state.profiles,
+		panelReasoning: state.panelReasoning,
+		judgeReasoning: state.judgeReasoning,
+		enabled: state.enabled,
+		mode: state.mode,
+		panelTools: state.panelTools,
+		panelToolsExplicit: state.panelToolsExplicit,
+		maxToolCalls: state.maxToolCalls,
+		toolsConsented: state.toolsConsented,
+		footerDisplay: state.footerDisplay,
+	};
+}
+
+/** Record an explicit panel-tools choice from the setup config row. */
+export function setSetupPanelTools(
+	state: Pick<FusionSetupState, "panelTools" | "panelToolsExplicit" | "toolsConsented">,
+	value: ToolMode,
+): void {
+	state.panelTools = value;
+	state.panelToolsExplicit = true;
+	if (!isMutatingSelection(value)) state.toolsConsented = false;
+}
+
 /**
  * Unified fusion setup UI: a navigable two-section screen (Models + Config).
  *
@@ -154,23 +189,11 @@ export async function selectFusionSetup(
 	available: Model<Api>[],
 	initial: FusionSetupState,
 ): Promise<FusionSetupState | null> {
-	if (!ctx.hasUI) return null;
+	if (!canUseSetupCustomUi(ctx)) return null;
 
 	const models = toModelInfo(available);
 	const nameById = new Map(models.map((m) => [m.identifier, m.name] as const));
-	const state: FusionSetupState = {
-		selectedIds: new Set(initial.selectedIds),
-		judgeId: initial.judgeId,
-		profileName: initial.profileName,
-		profiles: initial.profiles,
-		panelReasoning: initial.panelReasoning,
-		judgeReasoning: initial.judgeReasoning,
-		enabled: initial.enabled ?? false,
-		panelTools: initial.panelTools ?? "none",
-		maxToolCalls: clampMaxToolCalls(initial.maxToolCalls),
-		toolsConsented: initial.toolsConsented ?? false,
-		footerDisplay: initial.footerDisplay ?? "full",
-	};
+	const state = cloneSetupState(initial);
 
 	interface ConfigRow {
 		label: string;
@@ -219,8 +242,7 @@ export async function selectFusionSetup(
 			values: TOOL_MODE_CYCLE,
 			get: () => state.panelTools ?? "none",
 			set: (v) => {
-				state.panelTools = v as ToolMode;
-				if (!isMutatingSelection(state.panelTools)) state.toolsConsented = false;
+				setSetupPanelTools(state, v as ToolMode);
 			},
 			note: () =>
 				isMutatingSelection(state.panelTools)
@@ -250,7 +272,7 @@ export async function selectFusionSetup(
 					? "hide Fusion status"
 					: state.footerDisplay === "compact"
 						? "show only fusion mode and panel count"
-						: "show fusion mode, panel, judge, and tools",
+						: "show panel, judge, reasoning, and tools while forced on",
 		},
 	);
 
@@ -381,19 +403,7 @@ export async function selectFusionSetup(
 				return;
 			}
 			// Judge may be unset (auto) or any model — it is NOT forced into the panel.
-			done({
-				selectedIds: new Set(state.selectedIds),
-				judgeId: state.judgeId,
-				profileName: state.profileName,
-				profiles: state.profiles,
-				panelReasoning: state.panelReasoning,
-				judgeReasoning: state.judgeReasoning,
-				enabled: state.enabled,
-				panelTools: state.panelTools,
-				maxToolCalls: state.maxToolCalls,
-				toolsConsented: state.toolsConsented,
-				footerDisplay: state.footerDisplay,
-			});
+			done(snapshotSetupState(state));
 		}
 
 		refresh();
@@ -404,6 +414,9 @@ export async function selectFusionSetup(
 			},
 			invalidate() {
 				container.invalidate();
+			},
+			handleMouse(event: TuiMouseEvent) {
+				return container.handleMouse(event);
 			},
 			handleInput(data: string) {
 				// Search sub-mode: typing filters; Enter/Esc leave search (keeping the filter).

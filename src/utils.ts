@@ -47,17 +47,72 @@ export function extractJson<T>(text: string): T | undefined {
 	const trimmed = text.trim();
 	if (!trimmed) return undefined;
 
-	const attempts = [trimmed];
-	const fenced = trimmed.match(/```(?:json)?\s*([\s\S]*?)\s*```/);
-	if (fenced?.[1]) attempts.push(fenced[1].trim());
+	const direct = tryParseJson<T>(trimmed);
+	if (direct !== undefined) return direct;
 
-	// Fall back to the outermost { ... } span when the model adds prose before/after JSON.
-	const brace = trimmed.match(/\{[\s\S]*\}/);
-	if (brace) attempts.push(brace[0]);
-
-	for (const candidate of attempts) {
-		const parsed = tryParseJson<T>(candidate);
+	// Scan every fenced block, preferring json-tagged ones before other languages.
+	const fences = extractFencedBlocks(trimmed);
+	const orderedFences = [
+		...fences.filter((fence) => fence.tag === "json"),
+		...fences.filter((fence) => fence.tag !== "json"),
+	];
+	for (const fence of orderedFences) {
+		const parsed = tryParseJson<T>(fence.content.trim());
 		if (parsed !== undefined) return parsed;
+		const balanced = extractBalancedJson<T>(fence.content);
+		if (balanced !== undefined) return balanced;
+	}
+
+	// Scan balanced { ... } spans (respecting string literals/escapes) before greedy fallback.
+	const balanced = extractBalancedJson<T>(trimmed);
+	if (balanced !== undefined) return balanced;
+
+	// Last-resort greedy span (e.g. malformed inner braces in strings/prose).
+	const brace = trimmed.match(/\{[\s\S]*\}/);
+	if (brace) {
+		const parsed = tryParseJson<T>(brace[0]);
+		if (parsed !== undefined) return parsed;
+	}
+	return undefined;
+}
+
+function extractFencedBlocks(text: string): Array<{ tag: string; content: string }> {
+	const blocks: Array<{ tag: string; content: string }> = [];
+	const fence = /```[ \t]*([A-Za-z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/g;
+	let match: RegExpExecArray | null;
+	while ((match = fence.exec(text)) !== null) {
+		blocks.push({ tag: (match[1] ?? "").toLowerCase(), content: match[2] ?? "" });
+	}
+	return blocks;
+}
+
+function extractBalancedJson<T>(text: string): T | undefined {
+	for (let start = 0; start < text.length; start++) {
+		if (text[start] !== "{") continue;
+		let depth = 0;
+		let inString = false;
+		let escaped = false;
+		for (let i = start; i < text.length; i++) {
+			const ch = text[i]!;
+			if (inString) {
+				if (escaped) escaped = false;
+				else if (ch === "\\") escaped = true;
+				else if (ch === '"') inString = false;
+				continue;
+			}
+			if (ch === '"') {
+				inString = true;
+			} else if (ch === "{") {
+				depth++;
+			} else if (ch === "}") {
+				depth--;
+				if (depth === 0) {
+					const parsed = tryParseJson<T>(text.slice(start, i + 1));
+					if (parsed !== undefined) return parsed;
+					break;
+				}
+			}
+		}
 	}
 	return undefined;
 }

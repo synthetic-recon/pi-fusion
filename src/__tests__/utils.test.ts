@@ -40,6 +40,30 @@ test("extractJson trailing-comma repair preserves string contents", () => {
 	eq(stripTrailingCommas('{"a":"x, }"}'), '{"a":"x, }"}', "valid JSON with comma text in a string is unchanged");
 });
 
+test("extractJson prefers a JSON fence after a non-JSON fence", () => {
+	const text = [
+		"Here is some code:",
+		"```ts",
+		"const value = { not: \"json\" };",
+		"```",
+		"And here is the payload:",
+		"```json",
+		'{"ok":true,"source":"json-fence"}',
+		"```",
+	].join("\n");
+	eq(extractJson(text), { ok: true, source: "json-fence" }, "json fence wins after ts fence");
+});
+
+test("extractJson ignores {brace} tokens in prose around JSON", () => {
+	const text = 'First {note} then the result: {"ok":true,"list":[1,2]} and finally {done}.';
+	eq(extractJson(text), { ok: true, list: [1, 2] }, "balanced object chosen over prose braces");
+});
+
+test("extractJson repairs trailing commas inside prose-surrounded JSON", () => {
+	const text = 'Prose {example} before\n{"ok":true,"items":["a","b",],}\nand {trailing} prose after';
+	eq(extractJson(text), { ok: true, items: ["a", "b"] }, "trailing commas repaired");
+});
+
 test("mapWithConcurrencyLimit runs all tasks", async () => {
 	const inputs = [1, 2, 3, 4, 5];
 	const results = await mapWithConcurrencyLimit(inputs, 2, async (n) => n * 2);

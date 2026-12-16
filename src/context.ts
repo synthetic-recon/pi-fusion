@@ -18,10 +18,6 @@ export function isFusionDumpText(text: string): boolean {
 	return ("responses" in parsed || "excerpts" in parsed) && "panel_models" in parsed;
 }
 
-function isFusionDumpEntry(entry: { customType?: unknown }): boolean {
-	return entry.customType === "fusion-state";
-}
-
 export function normalizeContextTurns(value: number | undefined): number {
 	if (value === undefined || !Number.isFinite(value)) return DEFAULT_CONTEXT_TURNS;
 	return Math.max(1, Math.min(MAX_CONTEXT_TURNS, Math.floor(value)));
@@ -50,13 +46,13 @@ export function buildRecentContextFromEntries(entries: unknown[], turns: number 
 	let userMessagesSeen = 0;
 
 	for (let i = entries.length - 1; i >= 0; i--) {
-		const entry = entries[i] as { type?: unknown; customType?: unknown; message?: { role?: unknown; toolName?: unknown } };
-		if (isFusionDumpEntry(entry)) continue;
+		const entry = entries[i] as { type?: unknown; message?: { role?: unknown; toolName?: unknown } };
 		if (entry?.type !== "message" || !entry.message) continue;
 		const role = entry.message.role;
 		if (role !== "user" && role !== "assistant") continue;
 		const text = extractMessageText(entry.message);
-		if (!text || isFusionDumpText(text)) continue;
+		// Only assistant fusion dumps are noise; a user pasting one is discussing it.
+		if (!text || (role === "assistant" && isFusionDumpText(text))) continue;
 		messages.unshift({ role, text });
 		if (role === "user") {
 			userMessagesSeen++;

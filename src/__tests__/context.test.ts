@@ -93,6 +93,21 @@ test("buildRecentContextFromEntries keeps a reply that only quotes analysis JSON
 	if (!context.includes("quoted-example")) throw new Error("quoted analysis example should not drop the turn");
 });
 
+test("buildRecentContextFromEntries preserves a user message that pastes a fusion dump", () => {
+	const dump = JSON.stringify({
+		status: "ok",
+		analysis: { consensus: ["user-quoted-consensus"], contradictions: [], partial_coverage: [], unique_insights: [], blind_spots: [] },
+		responses: [{ model: "a/m", content: "user-pasted-panel-answer" }],
+		panel_models: ["a/m"],
+	});
+	const entries = [msg("user", `Please explain this output:\n${dump}`), msg("assistant", "Sure, here is why.")];
+	const context = buildRecentContextFromEntries(entries, 1);
+	if (!context) throw new Error("expected context");
+	if (!context.includes("user-pasted-panel-answer")) throw new Error("user-pasted fusion dump was dropped");
+	if (!context.includes("user-quoted-consensus")) throw new Error("user-pasted analysis was dropped");
+	if (!context.includes("Assistant: Sure, here is why.")) throw new Error("expected assistant reply");
+});
+
 test("buildFusionTaskText wraps context and current task", () => {
 	const task = buildFusionTaskText("Decide", "User: prior");
 	if (!task.includes("Recent conversation context:")) throw new Error("missing context heading");

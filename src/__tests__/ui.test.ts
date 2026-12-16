@@ -4,12 +4,18 @@
 
 import {
 	applySetupProfile,
+	canUseSetupCustomUi,
+	cloneSetupState,
 	markSetupCustom,
 	modelBadges,
+	selectFusionSetup,
+	setSetupPanelTools,
+	snapshotSetupState,
 	togglePanelMember,
 	toggleJudgeSelection,
 } from "../ui.ts";
 import type { FusionSetupState } from "../ui.ts";
+import type { ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { eq, test } from "./_harness.ts";
 
 test("togglePanelMember adds and removes", () => {
@@ -89,4 +95,56 @@ test("profile-owned edits mark setup custom while unrelated config can retain pr
 	};
 	markSetupCustom(state);
 	eq(state.profileName, undefined, "profile-owned edit clears provenance");
+});
+
+test("cloneSetupState and snapshotSetupState preserve mode and panelToolsExplicit", () => {
+	const initial: FusionSetupState = {
+		selectedIds: new Set(["a/m"]),
+		judgeId: "a/m",
+		enabled: false,
+		mode: "off",
+		panelTools: "readonly",
+		panelToolsExplicit: true,
+	};
+	const cloned = cloneSetupState(initial);
+	eq(cloned.mode, "off", "mode off survives cloning");
+	eq(cloned.panelToolsExplicit, true, "panelToolsExplicit survives cloning");
+	eq(cloned.panelTools, "readonly", "panelTools survives cloning");
+
+	const saved = snapshotSetupState(cloned);
+	eq(saved.mode, "off", "mode off survives save");
+	eq(saved.panelToolsExplicit, true, "panelToolsExplicit survives save");
+});
+
+test("changing Panel tools marks the choice explicit (including none)", () => {
+	const state: Pick<FusionSetupState, "panelTools" | "panelToolsExplicit" | "toolsConsented"> = {
+		panelTools: "readonly",
+		panelToolsExplicit: false,
+		toolsConsented: true,
+	};
+	setSetupPanelTools(state, "none");
+	eq(state.panelTools, "none", "panel tools set to none");
+	eq(state.panelToolsExplicit, true, "explicit override recorded");
+	eq(state.toolsConsented, false, "non-mutating choice clears consent");
+});
+
+test("selectFusionSetup returns null in RPC mode even when hasUI is true", async () => {
+	eq(canUseSetupCustomUi({ hasUI: true, mode: "rpc" }), false, "rpc custom UI disallowed");
+	eq(canUseSetupCustomUi({ hasUI: true, mode: "tui" }), true, "tui allowed");
+	eq(canUseSetupCustomUi({ hasUI: true }), true, "older mock without mode falls back to hasUI");
+
+	let customCalled = false;
+	const ctx = {
+		hasUI: true,
+		mode: "rpc",
+		ui: {
+			custom: () => {
+				customCalled = true;
+				return Promise.resolve(null);
+			},
+		},
+	} as unknown as ExtensionContext;
+	const result = await selectFusionSetup(ctx, [], { selectedIds: new Set(["a/m"]), judgeId: undefined });
+	eq(result, null, "rpc returns null");
+	eq(customCalled, false, "rpc never calls ctx.ui.custom");
 });
