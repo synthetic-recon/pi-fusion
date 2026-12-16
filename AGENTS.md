@@ -14,8 +14,8 @@ blind spots). See `README.md` for user-facing behavior and `docs/proposals/` for
 - Run a single suite: `node --import jiti/register src/__tests__/<name>.test.ts`.
 - `npx tsc --noEmit --noUnusedLocals --noUnusedParameters` — stricter pass; catches dead
   imports/locals that `npm run check` won't. Run it before finishing a change.
-- `npm pack --dry-run` — verify the published tarball (the `files` glob is `src/*.ts` + docs; it is
-  **non-recursive**, so `src/__tests__/` and `docs/` are correctly excluded).
+- `npm pack --dry-run` — verify the published tarball (`src/*.ts` plus top-level markdown files and
+  `tsconfig.json`; it is **non-recursive**, so `src/__tests__/` and `docs/` are correctly excluded).
 - Try it live in pi: `pi -e .` (or `pi install /abs/path`), then `/reload` after edits.
 - **Requires Node ≥ 22.19.0** (the `@earendil-works/pi-*` peers need it; built-in tools load
   undici 8). CI runs Node 22.
@@ -24,7 +24,8 @@ blind spots). See `README.md` for user-facing behavior and `docs/proposals/` for
 
 **Extension shape.** `src/index.ts` `export default function (pi: ExtensionAPI)` is the entry point.
 It registers the `fusion` tool, the `/fusion*` commands, and lifecycle handlers (`input`,
-`tool_call`, `session_start`/`session_tree`/`model_select`, `agent_settled`). Everything is wired
+`tool_call`, `session_start`/`session_tree`/`model_select`, `agent_start`, `agent_settled`,
+`session_shutdown`). Everything is wired
 against pi's peer packages — `@earendil-works/pi-ai` (model/message types, `hasApi`),
 `pi-coding-agent` (`ExtensionAPI`/`ExtensionContext`, `ModelRegistry`, tool factories), `pi-tui`
 (TUI components), and `typebox` (tool param schemas). The peer floor is **Pi ≥ 1.0.0**; the
@@ -33,7 +34,7 @@ API against its installed `.d.ts` before using it** — much of it is typed-only
 written docs.
 
 **The pipeline** (`src/fusion.ts` `runFusion`): resolve panel + judge (`selection.ts`
-`resolvePanelAndJudge`) → run the panel concurrently (`utils.ts` `mapWithConcurrencyLimit`,
+`resolveFusionPlan`, wrapped by `fusion.ts` `resolveFusionSelection`) → run the panel concurrently (`utils.ts` `mapWithConcurrencyLimit`,
 `PANEL_CONCURRENCY`) through `llm.ts` (`callModelText`, or `callModelWithTools` when panel tools are
 enabled) → if ≥2 panelists succeed, the judge produces a JSON analysis parsed by `utils.extractJson`
 → assembled into `FusionDetails` (`types.ts`). Partial failure degrades gracefully (single success
@@ -54,14 +55,14 @@ skips the judge; all-failed is classified).
 only) then global `~/.pi/agent/fusion.json`; `applyDefaults` fills every numeric knob and returns a
 `ResolvedFusionConfig` (so callers read `config.*` directly, not `?? DEFAULT`). **Panel/judge are
 always user configuration** — the `fusion` tool deliberately exposes no `analysis_models`/`model`
-params, so the invoking model can't pick them. Effective precedence: session selection
-(`/fusion-setup`) → `fusion.json` → auto-diverse selection.
+params, so the invoking model can't pick them. Effective precedence: one-shot `--panel` →
+session snapshot (`/fusion-setup`) → `defaultPanel` → legacy `fusion.json` → auto-diverse.
 
 **Session state.** There is no key/value store: state is appended as custom session entries via
 `pi.appendEntry("fusion-state", …)` and read back by scanning `ctx.sessionManager.getBranch()`
 (`selection.ts` owns restoration). The footer, `/fusion-status`, `/fusion on`, forced input, and
-session options derive from `effectivePanel` (session → falls back to `fusion.json`). Modes
-(`available`/`forced`/`off`) live in that state.
+session options derive from `resolveDisplayState` (session snapshot → falls back to `fusion.json`).
+Modes (`available`/`forced`/`off`) live in that state.
 
 **Panel tools (multi-turn).** `tools.ts` builds tool definitions only from pi's hard-coded
 `create*ToolDefinition` factories (an allowlist) — this is the recursion guarantee: the `fusion`
@@ -73,8 +74,9 @@ serialize the panel.
 
 **Setup UI.** `src/ui.ts` `selectFusionSetup` is a custom `ctx.ui.custom` TUI: a two-section
 (models `SelectList` + config) screen with independent panel (`p`) and judge (`j`) toggles. The
-pure selection helpers (`togglePanelMember`, `toggleJudgeSelection`, `modelBadges`) are exported and
-unit-tested; the TUI rendering is not.
+exported pure/state helpers (`applySetupProfile`, `markSetupCustom`, `togglePanelMember`,
+`toggleJudgeSelection`, `modelBadges`, `canUseSetupCustomUi`, `cloneSetupState`,
+`snapshotSetupState`, `setSetupPanelTools`) are unit-tested; the TUI rendering itself is not.
 
 ## Conventions & gotchas
 

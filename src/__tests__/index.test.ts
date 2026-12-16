@@ -19,6 +19,7 @@ import registerFusionExtension, {
 	parsePanelCommand,
 } from "../index.ts";
 import type { PendingPanelSelection } from "../index.ts";
+import { resolveDisplayState, restoreSessionState } from "../selection.ts";
 import type { Api, Model, StopReason } from "../types.ts";
 
 async function withProjectConfig(
@@ -88,6 +89,15 @@ test("parsePanelCommand rejects missing panel names and prompts", () => {
 	if (missingPrompt.ok) throw new Error("expected missing prompt failure");
 	if (!missingName.error.includes("name")) throw new Error(`unexpected error: ${missingName.error}`);
 	if (!missingPrompt.error.includes("prompt")) throw new Error(`unexpected error: ${missingPrompt.error}`);
+});
+
+test("fusion tool registers sequential execution mode and model-only exposure", () => {
+	const host = createFakeExtensionHost();
+	registerFusionExtension(host.pi);
+	const tool = host.tools.get("fusion");
+	if (!tool) throw new Error("expected fusion tool to be registered");
+	eq(tool.executionMode, "sequential", "fusion tool serializes concurrent tool calls");
+	eq(tool.exposure, "model-only", "fusion tool uses model-only exposure");
 });
 
 test("fusion tool registers model-only exposure and exposes only prompt and context controls", () => {
@@ -505,4 +515,149 @@ test("lifecycle refresh publishes and clears only Fusion's keyed status", async 
 		eq(host.statuses.at(-1), { key: "fusion", text: undefined }, "missing state clears stale Fusion status");
 		eq(footerCalls, 0, "clearing status does not replace Pi's footer renderer");
 	});
+});
+
+// ---------------------------------------------------------------------------
+// Fix-3 regressions
+// ---------------------------------------------------------------------------
+
+test("/fusion-setup save while off persists profile, tool override, and explicit reasoning", async () => {
+	await withProjectConfig(
+		{
+			panels: {
+				quality: {
+					models: ["test/a", "test/b"],
+					judge: "test/a",
+					panelReasoning: "high",
+					judgeReasoning: "xhigh",
+				},
+			},
+			panelTools: "readonly",
+		},
+		async (cwd) => {
+			const modelA = fakeModel("test", "a");
+			const modelB = fakeModel("test", "b");
+			const registry = createFakeRegistry([modelA, modelB]);
+			const savedState = {
+				selectedIds: new Set(["test/a", "test/b"]),
+				judgeId: "test/a",
+				profileName: "quality",
+				mode: "off" as const,
+				enabled: false,
+				panelTools: "none" as const,
+				panelToolsExplicit: true,
+				panelReasoning: undefined,
+				judgeReasoning: undefined,
+				panelReasoningExplicit: true,
+				judgeReasoningExplicit: true,
+				maxToolCalls: 16,
+				toolsConsented: false,
+				footerDisplay: "full" as const,
+			};
+			const host = createFakeExtensionHost({
+				cwd,
+				model: modelA,
+				modelRegistry: registry,
+				ui: {
+					custom: async () => savedState as never,
+				},
+			});
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-setup")?.handler;
+			if (!handler) throw new Error("expected /fusion-setup command");
+			await handler("", host.ctx);
+
+			const restored = restoreSessionState(host.ctx);
+			if (!restored) throw new Error("expected persisted session state");
+			eq(restored.mode, "off", "saving while off keeps mode off");
+			eq(restored.profileName, "quality", "profile provenance is persisted");
+			eq(restored.panelTools, "none", "explicit none tool override is persisted");
+			eq(restored.panelToolsExplicit, true, "panelToolsExplicit is persisted");
+			eq(restored.panelReasoning, undefined, "cleared panel reasoning stays cleared");
+			eq(restored.panelReasoningExplicit, true, "panelReasoningExplicit is persisted");
+			eq(restored.judgeReasoning, undefined, "cleared judge reasoning stays cleared");
+			eq(restored.judgeReasoningExplicit, true, "judgeReasoningExplicit is persisted");
+
+			const display = resolveDisplayState(host.ctx);
+			eq(display.mode, "off", "display state stays off");
+			eq(display.profileName, "quality", "display state exposes the named profile");
+			eq(host.statuses.at(-1), { key: "fusion", text: "Fusion off" }, "footer renders Fusion off");
+		},
+	);
+});
+
+test("consuming a pending named panel inside the fusion tool suppresses the unused-panel warning", async () => {
+	await withProjectConfig(
+		{
+			panels: {
+				fast: { models: ["test/a"], judge: "test/a" },
+			},
+		},
+		async (cwd) => {
+			const model = fakeModel("test", "a");
+			const registry = createFakeRegistry([model]);
+			const host = createFakeExtensionHost({ cwd, model, modelRegistry: registry });
+			registerFusionExtension(host.pi);
+			const fusionCommand = host.commands.get("fusion")?.handler;
+			if (!fusionCommand) throw new Error("expected /fusion command");
+			const tool = host.tools.get("fusion");
+			if (!tool) throw new Error("expected fusion tool");
+
+			await fusionCommand("--panel fast explain this", host.ctx);
+			await host.emit("agent_start", {});
+			const result = await tool.execute(
+				"call-panel",
+				{ prompt: "explain this" },
+				undefined,
+				undefined,
+				host.ctx as never,
+			) as { details: { panel_profile?: string } };
+			eq(result.details.panel_profile, "fast", "pending named panel reached the fusion run");
+
+			await host.emit("agent_settled", { aborted: false });
+			const warnings = host.notifications.filter((n) =>
+				n.text.includes('Named panel "fast" was not used'),
+			);
+			eq(warnings.length, 0, "consumed panel must not trigger the unused-panel warning");
+		},
+	);
+});
+
+test("/fusion-report sanitizes provider errors on total failure without leaking raw payloads", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a", "test/b"],
+			judge: "test/a",
+		},
+		async (cwd) => {
+			const secret = "PRIVATE-PROMPT-MARKER-7731";
+			const rawPayload = "sk-live-provider-secret";
+			const modelA = fakeModel("test", "a");
+			const modelB = fakeModel("test", "b");
+			const registry = createFakeRegistry([modelA, modelB], {
+				onStreamSimple: () => {
+					throw new Error(`429 rate limit exceeded; echoed ${secret} ${rawPayload}`);
+				},
+			});
+			const host = createFakeExtensionHost({ cwd, model: modelA, modelRegistry: registry });
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-report")?.handler;
+			if (!handler) throw new Error("expected /fusion-report command");
+			await handler("explain", host.ctx);
+
+			const report = host.editorText;
+			if (!report) throw new Error("expected failure report in editor");
+			if (!report.includes("# Fusion Report (failed)")) throw new Error("missing failed header");
+			if (!report.includes("test/a — rate limited (429)") || !report.includes("test/b — rate limited (429)")) {
+				throw new Error(`expected sanitized per-model errors: ${report}`);
+			}
+			if (report.includes(secret)) throw new Error("report leaked the prompt marker");
+			if (report.includes(rawPayload)) throw new Error("report leaked the raw provider payload");
+			eq(
+				host.notifications.at(-1)?.text,
+				"Fusion report failed — diagnostic report prefilled in editor.",
+				"total provider failure notifies with the diagnostic toast",
+			);
+		},
+	);
 });

@@ -87,7 +87,7 @@ Run a single prompt through fusion without changing the session mode:
 /fusion --panel quality <prompt>
 ```
 
-The active model calls fusion, then writes the final answer itself in its normal voice. `--panel <name>` selects a configured named panel for that agent run only; the next run returns to the session/default selection. This stateful `/fusion --panel` form requires interactive mode. In print mode, use `/fusion-report --panel <name> <prompt>` to run the named panel directly.
+The active model calls fusion, then writes the final answer itself in its normal voice. `--panel <name>` selects a configured named panel for the first `fusion` call in that interactive agent run only; the next run (or a later fusion call in the same run) returns to the session/default selection. This stateful `/fusion --panel` form requires interactive mode. In print mode, use `/fusion-report --panel <name> <prompt>` to run the named panel directly.
 
 ### Adding conversation context
 
@@ -151,7 +151,7 @@ Generate a project-local template with `/fusion-init`, or write one by hand. Nam
 | `panels` | none | Reusable named panels. Each entry requires `models` and may set `judge`, `panelReasoning`, and `judgeReasoning`. |
 | `defaultPanel` | none | Named panel used when there is no one-shot or session selection. An invalid default warns and falls through to legacy or auto selection. |
 | `panel` | auto-diverse | Legacy top-level model identifiers in `provider/id` form. Still supported; only authed models are used. |
-| `judge` | current model, then first panel model | Legacy/default judge model identifier in `provider/id` form. Named panels inherit it when they omit `judge`. |
+| `judge` | configured judge → current model → first panel model | Legacy/default judge model identifier in `provider/id` form. Named panels inherit it when they omit `judge`. A cleared judge in a session snapshot falls back through the configured judge, then the current model, then the first panel model. |
 | `panelReasoning` | provider default | Reasoning effort for panel calls: `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Named panels may override it. |
 | `judgeReasoning` | provider default | Independent reasoning effort for judge synthesis, using the same levels. Named panels may override it. |
 | `maxPanelModels` | 3 | Max panel size (1–8). |
@@ -161,11 +161,11 @@ Generate a project-local template with `/fusion-init`, or write one by hand. Nam
 | `panelTools` | `"none"` | Panel tool access: `"none"`, `"readonly"` (read/grep/find/ls), `"all"` (adds bash/edit/write), or an explicit tool-name list (e.g. `["read", "grep"]`). The list form is **config-file only**. Selecting `none` in `/fusion-setup` explicitly disables a configured value for the session. |
 | `maxToolCalls` | 16 | Max tool-call steps **per panel model** when tools are on (1–100). Models batch several calls per turn, so this is the per-agent budget; total ≈ panel size × this. |
 | `panelToolsConsent` | `false` | Pre-authorize mutating tools in non-interactive (`-p`) runs. |
-| `footerDisplay` | `"full"` | Fusion status verbosity: `"full"` includes mode, active named panel, panel count, reasoning, judge, and tools **while Fusion is forced on** (`/fusion on`); `available` and `off` collapse to mode + panel count so a configured panel stops crowding the footer in sessions that never run it. `"compact"` always shows mode + panel count; `"off"` clears only Fusion's keyed status. The legacy key name is retained for compatibility. |
+| `footerDisplay` | `"full"` | Fusion status verbosity: `"full"` includes mode, active named panel, panel count, reasoning, judge, and tools **while Fusion is forced on** (`/fusion on`); `available` collapses to `Fusion available • N panel`, and `off` renders `Fusion off` (with no panel count), so a configured panel stops crowding the footer in sessions that never run it. `"compact"` always shows mode + panel count; `"off"` clears only Fusion's keyed status. The legacy key name is retained for compatibility. |
 
 **Precedence.** Everything resolves one-shot `--panel` selection → session snapshot (`/fusion-setup`) → `defaultPanel` → legacy top-level `panel`/`judge` → auto-selection. Project-local config replaces global config rather than merging with it. An explicit unknown, malformed, empty, or unusable named panel fails before any provider call; an invalid `defaultPanel` warns and continues through legacy/auto selection. The invoking model can't override any of this (the tool takes only the prompt + optional context controls).
 
-**How models are resolved.** Reference models as `provider/id` (e.g. `openai/gpt-5.5`); a bare `id` matches by exact id across providers. Only authed models are used; a configured model that isn't authed is skipped with a warning. With no panel configured, fusion auto-selects a diverse set spread across providers. The judge defaults to your current model, falling back to the first panel model.
+**How models are resolved.** Reference models as `provider/id` (e.g. `openai/gpt-5.5`); a bare `id` matches by exact id across providers. Only authed models are used; a configured model that isn't authed is skipped with a warning. With no panel configured, fusion auto-selects a diverse set spread across providers. The judge resolves as configured judge → current model → first panel model (a cleared session judge falls back through the same chain).
 
 **Reasoning support.** Fusion asks Pi which provider-neutral reasoning levels each model supports. If a requested level is unsupported, that model runs without the requested reasoning and Fusion reports a non-fatal warning; it does not silently substitute another level. Panel reasoning is preserved across every tool-loop turn and forced finalization. Judge reasoning is used only when at least two panel models succeed and synthesis runs. Reasoning can increase latency, token use, and provider cost.
 
@@ -224,7 +224,7 @@ Yes. `/fusion-setup` and the stateful `/fusion --panel` form are interactive-onl
 | `/fusion on` \| `available` \| `off` | Set the session mode (aliases: `forced`, `auto`, `disable`). `/fusion on` uses `fusion.json` / `defaultPanel` when there is no `/fusion-setup` snapshot. |
 | `/fusion` | With no argument, toggle between `available` and `forced`. |
 | `/fusion <prompt>` | Force fusion for a single prompt, then answer normally. |
-| `/fusion --panel <name> <prompt>` | Use a named panel for this interactive agent run only, then return to the prior selection. |
+| `/fusion --panel <name> <prompt>` | Use a named panel for the first `fusion` call in this interactive agent run only, then return to the prior selection. |
 | `/fusion-status` | Show the current mode, named panel when applicable, panel snapshot, reasoning, judge, tools, and Fusion status verbosity. |
 | `/fusion-report [--panel <name>] <prompt>` | Run fusion directly and write the full panel/judge diagnostic report (truncation, token usage, tool counts, warnings, failed-model errors) into the editor; named selection also works in print mode. |
 | `/fusion-init` | Write a `.pi/fusion.json` template (confirms before overwriting; trusted projects only). |

@@ -7,14 +7,13 @@ import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-	compactFusionToolText,
-	emptyPanelError,
 	parseFusionAnalysis,
 	resolveFusionSelection,
 	resolvePanelReasoning,
 	runFusion,
 } from "../fusion.ts";
-import { buildPanelSystemPrompt } from "../llm.ts";
+import { compactFusionToolText, formatReport } from "../format.ts";
+import { buildPanelSystemPrompt, emptyPanelError } from "../llm.ts";
 import type { Api, Model, ThinkingLevel, Usage } from "../types.ts";
 import { createFakeRegistry, createFakeUsage, eq, fakeModel, test, withEmptyAgentDir } from "./_harness.ts";
 
@@ -72,6 +71,44 @@ test("emptyPanelError flags blank/whitespace output as a failure", () => {
 
 test("emptyPanelError attributes a capped empty to the loop guard/budget", () => {
 	eq(emptyPanelError("", true), "no text answer (tool-call budget or loop guard hit)", "capped + empty");
+});
+
+test("parseFusionAnalysis rejects malformed nested judge fields", () => {
+	eq(
+		parseFusionAnalysis({ contradictions: [{ topic: "example" }] }),
+		undefined,
+		"contradiction missing stances is rejected",
+	);
+	eq(
+		parseFusionAnalysis({ contradictions: [{ topic: "example", stances: [{ model: "a/b" }] }] }),
+		undefined,
+		"stance missing text is rejected",
+	);
+	eq(parseFusionAnalysis({ consensus: ["ok", 2] }), undefined, "non-string consensus item is rejected");
+	eq(parseFusionAnalysis({ blind_spots: [{}] }), undefined, "non-string blind spot is rejected");
+	eq(
+		parseFusionAnalysis({ partial_coverage: [{ models: "a/b", point: "p" }] }),
+		undefined,
+		"non-array models is rejected",
+	);
+	eq(
+		parseFusionAnalysis({ partial_coverage: [{ models: ["a/b"], point: 1 }] }),
+		undefined,
+		"non-string point is rejected",
+	);
+	eq(
+		parseFusionAnalysis({ unique_insights: [{ model: "a/b", insight: 1 }] }),
+		undefined,
+		"non-string insight is rejected",
+	);
+	eq(parseFusionAnalysis({ contradictions: ["not an object"] }), undefined, "non-object contradiction is rejected");
+	if (
+		parseFusionAnalysis({
+			contradictions: [{ topic: "t", stances: [{ model: "m", stance: "s" }] }],
+		}) === undefined
+	) {
+		throw new Error("a well-formed contradiction should parse");
+	}
 });
 
 // ---------------------------------------------------------------------------
@@ -860,5 +897,202 @@ test("judge stopping on length surfaces judge diagnostics and a truncation warni
 			throw new Error(`expected truncation-specific judge warning: ${result.details.warnings?.join("; ")}`);
 		}
 		eq(registry.calls.length, 4, "two panel calls plus two judge attempts");
+	});
+});
+
+// ---------------------------------------------------------------------------
+// Fix-3 regressions
+// ---------------------------------------------------------------------------
+
+test("runFusion retries and falls back cleanly when judge JSON has malformed nested fields", async () => {
+	const provider = "fusion-malformed-judge";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge");
+	const malformed = JSON.stringify({ contradictions: [{ topic: "example" }] });
+	const registry = scriptedRegistry(
+		[panelA, panelB, judge],
+		{
+			[`${provider}/panel-a`]: [textReply("answer a")],
+			[`${provider}/panel-b`]: [textReply("answer b")],
+			[`${provider}/judge`]: [textReply(malformed), textReply(malformed)],
+		},
+	);
+
+	await withRunConfig({}, async (cwd) => {
+		const result = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			"compare",
+			true,
+			{ analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`], model: `${provider}/judge` },
+			{} as any,
+			false,
+			undefined,
+		);
+
+		eq(result.details.status, "ok", "panel success is still ok");
+		eq(result.details.analysis, undefined, "malformed nested judge JSON is rejected");
+		eq(result.details.failure_reason, "unexpected_error", "judge failure is classified");
+		eq(registry.calls.length, 4, "two panel calls plus the single judge retry");
+		const report = formatReport(result.details);
+		if (!report.includes("Judge analysis unavailable")) {
+			throw new Error(`expected fallback report: ${report}`);
+		}
+		if (report.includes("example")) throw new Error("malformed judge item must not reach the report");
+	});
+});
+
+test("sanitized provider errors never leak prompts or raw payloads into results or reports", async () => {
+	const provider = "fusion-secret-error";
+	const secret = "TOP-SECRET-PROMPT-MARKER-9f2c";
+	const rawPayload = "sk-live-secret-payload";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge");
+	const registry = scriptedRegistry([panelA, panelB, judge], {
+		[`${provider}/panel-a`]: [
+			() => {
+				throw new Error(`429 rate limit exceeded; provider echoed ${secret} ${rawPayload}`);
+			},
+		],
+		[`${provider}/panel-b`]: [
+			() => {
+				throw new Error(`500 upstream error echoing ${secret}`);
+			},
+		],
+	});
+
+	await withRunConfig({}, async (cwd) => {
+		const result = await runFusion(
+			cwd,
+			registry,
+			undefined,
+			`private prompt ${secret}`,
+			true,
+			{ analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`], model: `${provider}/judge` },
+			{} as any,
+			false,
+			undefined,
+		);
+
+		eq(result.details.status, "error", "all provider errors fail the run");
+		const toolText = result.content[0]?.text ?? "";
+		const report = formatReport(result.details);
+		const surfaces: Array<[string, string]> = [
+			["details", JSON.stringify(result.details)],
+			["tool text", toolText],
+			["report", report],
+		];
+		for (const [label, text] of surfaces) {
+			if (text.includes(secret)) throw new Error(`${label} leaked the prompt marker`);
+			if (text.includes(rawPayload)) throw new Error(`${label} leaked the raw provider payload`);
+		}
+		eq(
+			result.details.failed_models?.map((f) => f.error),
+			["rate limited (429)", "provider service unavailable"],
+			"only fixed sanitized classifications reach failed_models",
+		);
+	});
+});
+
+test("explicitly cleared session panel reasoning overrides fusion.json reasoning", async () => {
+	const provider = "fusion-cleared-reasoning";
+	const panel = fakeModel(provider, "panel", { reasoning: true, thinkingLevelMap: { high: "high" } });
+	const seen: Array<ThinkingLevel | undefined> = [];
+	const registry = scriptedRegistry([panel], {
+		[`${provider}/panel`]: [
+			(model, _context, options) => {
+				seen.push(options?.reasoning);
+				return reply(model, "answer");
+			},
+		],
+	});
+
+	await withRunConfig(
+		{ panel: [`${provider}/panel`], judge: `${provider}/panel`, panelReasoning: "high" },
+		async (cwd) => {
+			const result = await runFusion(
+				cwd,
+				registry,
+				undefined,
+				"question",
+				true,
+				{
+					analysis_models: [`${provider}/panel`],
+					model: `${provider}/panel`,
+					panel_reasoning: undefined,
+					panel_reasoning_explicit: true,
+				},
+				{} as any,
+				false,
+				undefined,
+			);
+
+			eq(seen, [undefined], "panelist receives no reasoning option after an explicit clear");
+			eq(result.details.panel_reasoning, undefined, "cleared reasoning produces no diagnostics");
+		},
+	);
+});
+
+test("mutating panel tools without consent downgrade and with consent serialize", async () => {
+	const provider = "fusion-tools-consent";
+	const panelA = fakeModel(provider, "panel-a");
+	const panelB = fakeModel(provider, "panel-b");
+	const judge = fakeModel(provider, "judge");
+	const makeRegistry = () =>
+		scriptedRegistry(
+			[panelA, panelB, judge],
+			{
+				[`${provider}/panel-a`]: [textReply("answer a")],
+				[`${provider}/panel-b`]: [textReply("answer b")],
+				[`${provider}/judge`]: [textReply(JUDGE_JSON)],
+			},
+		);
+	const overrides = {
+		analysis_models: [`${provider}/panel-a`, `${provider}/panel-b`],
+		model: `${provider}/judge`,
+	};
+
+	await withRunConfig({ panelTools: "all" }, async (cwd) => {
+		const withoutConsent = await runFusion(
+			cwd,
+			makeRegistry(),
+			undefined,
+			"compare",
+			true,
+			overrides,
+			{} as any,
+			false,
+			undefined,
+		);
+		if (
+			!withoutConsent.details.warnings?.some((w) => w.includes("Mutating panel tools require consent"))
+		) {
+			throw new Error(`expected consent warning: ${withoutConsent.details.warnings?.join("; ")}`);
+		}
+		const downgradedMode = withoutConsent.details.panel_tools?.mode ?? "";
+		if (!downgradedMode.includes("read") || /bash|edit|write/.test(downgradedMode)) {
+			throw new Error(`expected read-only downgrade, got: ${downgradedMode}`);
+		}
+		eq(withoutConsent.details.panel_tools?.serialized, false, "downgraded tools are not mutating");
+
+		const withConsent = await runFusion(
+			cwd,
+			makeRegistry(),
+			undefined,
+			"compare",
+			true,
+			overrides,
+			{} as any,
+			true,
+			undefined,
+		);
+		eq(
+			withConsent.details.panel_tools,
+			{ mode: "all", max_tool_calls: 16, serialized: true },
+			"consent keeps mutating tools and serializes the panel",
+		);
 	});
 });

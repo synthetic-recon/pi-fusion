@@ -148,6 +148,29 @@ function forceFusionPrompt(prompt: string): string {
 	].join("\n");
 }
 
+function persistState(
+	pi: ExtensionAPI,
+	state: FusionSetupState | undefined,
+	mode: FusionMode,
+	explicitReasoning: { panelReasoningExplicit?: boolean; judgeReasoningExplicit?: boolean } = {},
+): void {
+	persistSessionState(pi, {
+		selectedIds: state?.selectedIds ?? new Set(),
+		judgeId: state?.judgeId,
+		profileName: state?.profileName,
+		mode,
+		panelTools: state?.panelTools,
+		panelToolsExplicit: state?.panelToolsExplicit,
+		maxToolCalls: state?.maxToolCalls,
+		toolsConsented: state?.toolsConsented,
+		footerDisplay: state?.footerDisplay,
+		panelReasoning: state?.panelReasoning,
+		judgeReasoning: state?.judgeReasoning,
+		panelReasoningExplicit: explicitReasoning.panelReasoningExplicit ?? state?.panelReasoningExplicit,
+		judgeReasoningExplicit: explicitReasoning.judgeReasoningExplicit ?? state?.judgeReasoningExplicit,
+	});
+}
+
 async function applySetup(
 	pi: ExtensionAPI,
 	ctx: ExtensionContext,
@@ -177,17 +200,11 @@ async function applySetup(
 	state.toolsConsented = toolsConsented;
 
 	const mode = normalizeMode(state);
-	persistSessionState(pi, {
-		selectedIds: state.selectedIds,
-		judgeId: state.judgeId,
-		mode,
-		panelTools: state.panelTools,
-		panelToolsExplicit: state.panelToolsExplicit,
-		maxToolCalls: state.maxToolCalls,
-		toolsConsented: state.toolsConsented,
-		footerDisplay: state.footerDisplay,
-		panelReasoning: state.panelReasoning,
-		judgeReasoning: state.judgeReasoning,
+	// /fusion-setup saves a complete detached snapshot, so reasoning is owned by the
+	// session even when the user left it at the provider default (undefined).
+	persistState(pi, state, mode, {
+		panelReasoningExplicit: state.panelReasoningExplicit ?? true,
+		judgeReasoningExplicit: state.judgeReasoningExplicit ?? true,
 	});
 	updateStatus(ctx);
 	ctx.ui.notify(formatSetupNotification(state, warnings), "info");
@@ -216,6 +233,7 @@ export default function (pi: ExtensionAPI) {
 		],
 		parameters: FusionParams,
 		exposure: "model-only",
+		executionMode: "sequential",
 		async execute(_toolCallId, params, signal, onUpdate, ctx) {
 			const consumed = consumePendingPanel(pendingPanel, ctx.sessionManager.getSessionId());
 			pendingPanel = consumed.pending;
@@ -315,18 +333,7 @@ export default function (pi: ExtensionAPI) {
 
 				const currentMode = normalizeMode(sessionState);
 				const nextMode = modeCommand ?? (currentMode === "forced" ? "available" : "forced");
-				persistSessionState(pi, {
-					selectedIds: sessionState?.selectedIds ?? new Set(),
-					judgeId: sessionState?.judgeId,
-					mode: nextMode,
-					panelTools: sessionState?.panelTools,
-					panelToolsExplicit: sessionState?.panelToolsExplicit,
-					maxToolCalls: sessionState?.maxToolCalls,
-					toolsConsented: sessionState?.toolsConsented,
-					footerDisplay: sessionState?.footerDisplay,
-					panelReasoning: sessionState?.panelReasoning,
-					judgeReasoning: sessionState?.judgeReasoning,
-				});
+				persistState(pi, sessionState, nextMode);
 				const nextDisplay = resolveDisplayState(ctx);
 				const statusText = formatFooterStatus(nextDisplay);
 				ctx.ui.setStatus("fusion", statusText);

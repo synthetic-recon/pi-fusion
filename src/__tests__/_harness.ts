@@ -23,20 +23,19 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
+let testQueue: Promise<void> = Promise.resolve();
+
 export function test(name: string, fn: () => void | Promise<void>) {
-	try {
-		Promise.resolve(fn()).then(
-			() => console.log(`✓ ${name}`),
-			(err) => {
-				console.error(`✗ ${name}:`, err);
-				process.exitCode = 1;
-			},
-		);
-	} catch (err) {
-		// Catch synchronous throws too, so a broken setup fails the suite rather than the process.
-		console.error(`✗ ${name}:`, err);
-		process.exitCode = 1;
-	}
+	testQueue = testQueue.then(async () => {
+		try {
+			await fn();
+			console.log(`✓ ${name}`);
+		} catch (err) {
+			console.error(`✗ ${name}`);
+			console.error(err);
+			process.exitCode = 1;
+		}
+	});
 }
 
 export function eq<T>(a: T, b: T, msg: string) {

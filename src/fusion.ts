@@ -36,16 +36,40 @@ import type {
 } from "./types.ts";
 import { mapWithConcurrencyLimit } from "./utils.ts";
 
-export { compactFusionToolText } from "./format.ts";
-export { emptyPanelError } from "./llm.ts";
-
 const ANALYSIS_KEYS = ["consensus", "contradictions", "partial_coverage", "unique_insights", "blind_spots"] as const;
 
-/** Accept judge JSON as FusionAnalysis; missing arrays default to []. */
+function isRecord(value: unknown): value is Record<string, unknown> {
+	return value != null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isStringArray(value: unknown): value is string[] {
+	return Array.isArray(value) && value.every((item) => typeof item === "string");
+}
+
+function isValidContradiction(value: unknown): value is FusionAnalysis["contradictions"][number] {
+	return isRecord(value)
+		&& typeof value.topic === "string"
+		&& Array.isArray(value.stances)
+		&& value.stances.every(
+			(stance) => isRecord(stance) && typeof stance.model === "string" && typeof stance.stance === "string",
+		);
+}
+
+function isValidPartialCoverage(value: unknown): value is FusionAnalysis["partial_coverage"][number] {
+	return isRecord(value) && isStringArray(value.models) && typeof value.point === "string";
+}
+
+function isValidUniqueInsight(value: unknown): value is FusionAnalysis["unique_insights"][number] {
+	return isRecord(value) && typeof value.model === "string" && typeof value.insight === "string";
+}
+
+/**
+ * Accept judge JSON as FusionAnalysis; missing arrays default to []. Every present section is
+ * strictly validated so malformed judge items never reach formatAnalysis/formatReport.
+ */
 export function parseFusionAnalysis(value: unknown): FusionAnalysis | undefined {
-	if (value == null || typeof value !== "object" || Array.isArray(value)) return undefined;
-	const obj = value as Record<string, unknown>;
-	const normalized: Record<string, unknown> = { ...obj };
+	if (!isRecord(value)) return undefined;
+	const normalized: Record<string, unknown> = { ...value };
 	// Some judges camelCase despite the prompt.
 	if (!Array.isArray(normalized.partial_coverage) && Array.isArray(normalized.partialCoverage)) {
 		normalized.partial_coverage = normalized.partialCoverage;
@@ -56,13 +80,31 @@ export function parseFusionAnalysis(value: unknown): FusionAnalysis | undefined 
 	if (!Array.isArray(normalized.blind_spots) && Array.isArray(normalized.blindSpots)) {
 		normalized.blind_spots = normalized.blindSpots;
 	}
-	if (!ANALYSIS_KEYS.some((key) => Array.isArray(normalized[key]))) return undefined;
+
+	let sawValidKey = false;
+	for (const key of ANALYSIS_KEYS) {
+		const section = normalized[key];
+		if (section === undefined) continue;
+		if (!Array.isArray(section)) return undefined;
+		const valid =
+			key === "consensus" || key === "blind_spots"
+				? isStringArray(section)
+				: key === "contradictions"
+					? section.every(isValidContradiction)
+					: key === "partial_coverage"
+						? section.every(isValidPartialCoverage)
+						: section.every(isValidUniqueInsight);
+		if (!valid) return undefined;
+		sawValidKey = true;
+	}
+	if (!sawValidKey) return undefined;
+
 	return {
-		consensus: Array.isArray(normalized.consensus) ? normalized.consensus : [],
-		contradictions: Array.isArray(normalized.contradictions) ? normalized.contradictions : [],
-		partial_coverage: Array.isArray(normalized.partial_coverage) ? normalized.partial_coverage : [],
-		unique_insights: Array.isArray(normalized.unique_insights) ? normalized.unique_insights : [],
-		blind_spots: Array.isArray(normalized.blind_spots) ? normalized.blind_spots : [],
+		consensus: (normalized.consensus as string[] | undefined) ?? [],
+		contradictions: (normalized.contradictions as FusionAnalysis["contradictions"] | undefined) ?? [],
+		partial_coverage: (normalized.partial_coverage as FusionAnalysis["partial_coverage"] | undefined) ?? [],
+		unique_insights: (normalized.unique_insights as FusionAnalysis["unique_insights"] | undefined) ?? [],
+		blind_spots: (normalized.blind_spots as string[] | undefined) ?? [],
 	};
 }
 
@@ -128,18 +170,6 @@ function selectionFailure(message: string, profileName: string | undefined, warn
 	return { ok: false, result: fusionToolResult(details) };
 }
 
-export async function resolveFusionModels(
-	cwd: string,
-	registry: ModelRegistry,
-	currentModel: Model<Api> | undefined,
-	projectTrusted: boolean,
-	overrides: FusionOptions,
-): Promise<ResolveResult> {
-	const selection = await resolveFusionSelection(loadConfig(cwd, projectTrusted), registry, currentModel, overrides);
-	if (!selection.ok) throw new Error(selection.result.details.error ?? "Fusion model selection failed");
-	return selection.resolution;
-}
-
 export async function runFusion(
 	cwd: string,
 	registry: ModelRegistry,
@@ -161,13 +191,11 @@ export async function runFusion(
 	const temperature = config.temperature;
 	const taskText = buildFusionTaskText(prompt, overrides.context_text);
 
-	const { panel, judge, warnings, profileName, source } = resolution;
-	const requestedPanelReasoning = source === "session"
-		? overrides.panel_reasoning ?? config.panelReasoning
-		: config.panelReasoning;
-	const requestedJudgeReasoning = source === "session"
-		? overrides.judge_reasoning ?? config.judgeReasoning
-		: config.judgeReasoning;
+	const { panel, judge, warnings, profileName } = resolution;
+	// resolveFusionPlan already folds session reasoning overrides (including explicit clears)
+	// into config.panelReasoning / config.judgeReasoning.
+	const requestedPanelReasoning = config.panelReasoning;
+	const requestedJudgeReasoning = config.judgeReasoning;
 	const panelReasoning = resolvePanelReasoning(panel, requestedPanelReasoning);
 	warnings.push(...panelReasoning.warnings);
 	const panelReasoningDetails = panelReasoning.requested
