@@ -108,6 +108,15 @@ test("buildRecentContextFromEntries preserves a user message that pastes a fusio
 	if (!context.includes("Assistant: Sure, here is why.")) throw new Error("expected assistant reply");
 });
 
+test("buildRecentContextFromEntries does not stall on huge malformed assistant messages", () => {
+	const hugeMalformed = "{".repeat(64_000);
+	const start = performance.now();
+	const context = buildRecentContextFromEntries([msg("user", "u1"), msg("assistant", hugeMalformed)], 1);
+	const elapsedMs = performance.now() - start;
+	if (!context) throw new Error("expected truncated context");
+	if (elapsedMs > 200) throw new Error(`recent context stalled for ${elapsedMs.toFixed(1)}ms`);
+});
+
 test("buildFusionTaskText wraps context and current task", () => {
 	const task = buildFusionTaskText("Decide", "User: prior");
 	if (!task.includes("Recent conversation context:")) throw new Error("missing context heading");

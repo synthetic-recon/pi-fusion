@@ -209,25 +209,7 @@ function resolvePanelAndJudge(
 		selectedJudge = options.autoJudge;
 	}
 
-	let judge: Model<Api> | undefined;
-	if (selectedJudge) {
-		const resolved = resolveModelIdentifier(registry, selectedJudge);
-		if (!resolved) {
-			warnings.push(`Unknown judge identifier: ${selectedJudge}`);
-		} else if (!registry.hasConfiguredAuth(resolved)) {
-			warnings.push(`Judge model not authed: ${modelDisplay(resolved)}`);
-		} else {
-			judge = resolved;
-		}
-	}
-
-	if (!judge && options.currentModel && registry.hasConfiguredAuth(options.currentModel)) {
-		judge = options.currentModel;
-	}
-
-	if (!judge) {
-		judge = panel[0];
-	}
+	const judge = resolveJudgeModel(registry, selectedJudge, options.currentModel, panel[0]!, warnings);
 
 	return {
 		panel,
@@ -241,6 +223,42 @@ function resolvePanelAndJudge(
 // ---------------------------------------------------------------------------
 // Session state normalization & persistence
 // ---------------------------------------------------------------------------
+
+function resolveJudgeModel(
+	registry: ModelRegistry,
+	selectedJudge: string | undefined,
+	currentModel: Model<Api> | undefined,
+	fallbackPanelFirst: Model<Api>,
+	warnings?: string[],
+): Model<Api> {
+	let judge: Model<Api> | undefined;
+	if (selectedJudge) {
+		const resolved = resolveModelIdentifier(registry, selectedJudge);
+		if (!resolved) {
+			warnings?.push(`Unknown judge identifier: ${selectedJudge}`);
+		} else if (!registry.hasConfiguredAuth(resolved)) {
+			warnings?.push(`Judge model not authed: ${modelDisplay(resolved)}`);
+		} else {
+			judge = resolved;
+		}
+	}
+
+	if (!judge && currentModel && registry.hasConfiguredAuth(currentModel)) {
+		judge = currentModel;
+	}
+
+	return judge ?? fallbackPanelFirst;
+}
+
+function hasPopulatedRegistry(registry: ModelRegistry | undefined): registry is ModelRegistry {
+	return Boolean(
+		registry &&
+			typeof registry.find === "function" &&
+			typeof registry.getAll === "function" &&
+			typeof registry.hasConfiguredAuth === "function" &&
+			registry.getAll().length > 0,
+	);
+}
 
 export function normalizeMode(state: { enabled?: boolean; mode?: FusionMode } | undefined): FusionMode {
 	if (state?.mode) return state.mode;
@@ -327,11 +345,10 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 	const cfg = rawConfig ?? loadConfig(ctx.cwd, ctx.isProjectTrusted());
 	const effectiveResult = resolveEffectiveConfig(cfg);
 	const effectiveConfig = effectiveResult.ok ? effectiveResult.config : applyDefaults(cfg, {});
-	const configJudge = effectiveResult.ok ? effectiveResult.config.judge : undefined;
 	const configProfileName = effectiveResult.ok ? effectiveResult.profileName : undefined;
-	const configPanel = effectiveConfig.panel ?? [];
 	const hasSessionSnapshot = (session?.selectedIds.size ?? 0) > 0;
 	const currentModelId = ctx.model ? modelDisplay(ctx.model) : undefined;
+	const registry = hasPopulatedRegistry(ctx.modelRegistry) ? ctx.modelRegistry : undefined;
 
 	let panelTools: ToolSelection | undefined;
 	if (session?.panelToolsExplicit && session.panelTools !== undefined) {
@@ -342,13 +359,36 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 		panelTools = effectiveConfig.panelTools;
 	}
 
+	const resolveDisplayJudge = (
+		candidateJudge: string | undefined,
+		panelIds: string[],
+	): string | undefined => {
+		if (!registry) {
+			return candidateJudge ?? currentModelId ?? panelIds[0];
+		}
+		const resolvedPanel = resolvePanelIdentifiers(registry, panelIds, MAX_PANEL_MODELS_HARD_LIMIT, []);
+		const fallbackFirst = resolvedPanel[0];
+		if (fallbackFirst) {
+			return modelDisplay(resolveJudgeModel(registry, candidateJudge, ctx.model, fallbackFirst));
+		}
+		if (candidateJudge) {
+			const resolved = resolveModelIdentifier(registry, candidateJudge);
+			if (resolved && registry.hasConfiguredAuth(resolved)) return modelDisplay(resolved);
+		}
+		if (ctx.model && registry.hasConfiguredAuth(ctx.model)) return modelDisplay(ctx.model);
+		return panelIds[0];
+	};
+
 	if (hasSessionSnapshot) {
 		const sessionPanel = Array.from(session!.selectedIds);
+		const sessionFallbackJudge = effectiveResult.ok
+			? (effectiveResult.config.judge ?? effectiveResult.legacyConfig?.judge)
+			: effectiveConfig.judge;
 		return {
 			mode: normalizeMode(session),
 			selectedIds: new Set(session!.selectedIds),
-			// Mirror resolveFusionPlan's judge fallback chain so display and execution agree.
-			judgeId: session!.judgeId ?? configJudge ?? currentModelId ?? sessionPanel[0],
+			// Mirror resolveFusionPlan's auth-aware judge fallback chain so display and execution agree.
+			judgeId: resolveDisplayJudge(session!.judgeId ?? sessionFallbackJudge, sessionPanel),
 			profileName: session!.profileName,
 			panelReasoning: session!.panelReasoning,
 			judgeReasoning: session!.judgeReasoning,
@@ -361,22 +401,40 @@ export function resolveDisplayState(ctx: ExtensionContext, rawConfig?: FusionCon
 		};
 	}
 
+	// When a populated registry is present and defaultPanel has zero authed models,
+	// mirror resolveFusionPlan's fallback to legacyConfig so display matches execution.
+	let activeConfig = effectiveConfig;
+	let activeProfileName = configProfileName;
+	if (
+		registry &&
+		effectiveResult.ok &&
+		effectiveResult.source === "default" &&
+		effectiveResult.legacyConfig
+	) {
+		const authedDefault = resolvePanelIdentifiers(registry, effectiveConfig.panel ?? [], effectiveConfig.maxPanelModels, []);
+		if (authedDefault.length === 0) {
+			activeConfig = effectiveResult.legacyConfig;
+			activeProfileName = undefined;
+		}
+	}
+	const activePanel = activeConfig.panel ?? [];
+
 	return {
 		mode: normalizeMode(session),
-		selectedIds: new Set(configPanel),
-		judgeId: configJudge ?? currentModelId ?? configPanel[0],
-		profileName: configProfileName,
+		selectedIds: new Set(activePanel),
+		judgeId: resolveDisplayJudge(activeConfig.judge, activePanel),
+		profileName: activeProfileName,
 		panelReasoning: session?.panelReasoningExplicit
 			? session.panelReasoning
-			: session?.panelReasoning ?? effectiveConfig.panelReasoning,
+			: session?.panelReasoning ?? activeConfig.panelReasoning,
 		judgeReasoning: session?.judgeReasoningExplicit
 			? session.judgeReasoning
-			: session?.judgeReasoning ?? effectiveConfig.judgeReasoning,
+			: session?.judgeReasoning ?? activeConfig.judgeReasoning,
 		panelTools,
-		maxToolCalls: session?.maxToolCalls ?? effectiveConfig.maxToolCalls,
+		maxToolCalls: session?.maxToolCalls ?? activeConfig.maxToolCalls,
 		toolsConsented: session?.toolsConsented ?? false,
 		footerDisplay: session?.footerDisplay ?? normalizeFooterDisplay(cfg.footerDisplay),
-		fromConfig: configPanel.length > 0,
+		fromConfig: activePanel.length > 0,
 		hasSessionSnapshot: false,
 	};
 }

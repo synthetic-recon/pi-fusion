@@ -7,11 +7,16 @@ import { extractJson } from "./utils.ts";
 const MAX_CONTEXT_TURNS = 10;
 const DEFAULT_CONTEXT_TURNS = 4;
 const MAX_CONTEXT_CHARS = 20000;
+/** Bound dump detection before context truncation so huge assistant messages never stall scanning. */
+const MAX_FUSION_DUMP_INSPECT_CHARS = 64_000;
 
 export type FusionContextMode = "none" | "recent";
 
 /** Prior fusion-state or a dump that has panel bodies plus panel_models. */
 export function isFusionDumpText(text: string): boolean {
+	if (text.length > MAX_FUSION_DUMP_INSPECT_CHARS) return false;
+	// Cheap marker check avoids JSON scanning ordinary prose or huge malformed payloads.
+	if (!text.includes('"panel_models"') || !text.includes('"status"')) return false;
 	const parsed = extractJson<Record<string, unknown>>(text);
 	if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return false;
 	if (parsed.status !== "ok" && parsed.status !== "error") return false;

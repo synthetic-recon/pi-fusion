@@ -952,3 +952,32 @@ test("buildSessionOptions omits session panel when session has no selectedIds", 
 	eq(options.analysis_models, undefined, "mode-only session contributes no panel");
 	eq(options.model, undefined, "mode-only session contributes no judge");
 });
+
+test("resolveDisplayState falls back past removed or unauthed configured judge to match execution", async () => {
+	const panelModel = fakeModel("openai", "gpt-4.1");
+	const currentModel = fakeModel("anthropic", "claude-sonnet-5-5");
+	const unauthedJudge = fakeModel("google", "removed-judge");
+	const registry = fakeRegistry([panelModel, currentModel, unauthedJudge], {
+		authed: (m) => modelDisplay(m) !== "google/removed-judge",
+	});
+	const rawConfig = {
+		panel: ["openai/gpt-4.1"],
+		judge: "google/removed-judge",
+	};
+	const ctx = {
+		...sessionContext([]),
+		model: currentModel,
+		modelRegistry: registry,
+	} as unknown as ExtensionContext;
+
+	const display = resolveDisplayState(ctx, rawConfig);
+	const plan = expectOk(await resolveFusionPlan(rawConfig, registry, currentModel, {}));
+	eq(display.judgeId, modelDisplay(plan.resolution.judge), "display judge matches execution judge");
+	eq(display.judgeId, "anthropic/claude-sonnet-5-5", "both fall back to authed current model");
+
+	// Also verify a completely unknown/removed judge id falls back identically.
+	const removedConfig = { panel: ["openai/gpt-4.1"], judge: "gone/old-judge" };
+	const removedDisplay = resolveDisplayState(ctx, removedConfig);
+	const removedPlan = expectOk(await resolveFusionPlan(removedConfig, registry, currentModel, {}));
+	eq(removedDisplay.judgeId, modelDisplay(removedPlan.resolution.judge), "removed judge falls back identically");
+});

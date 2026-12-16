@@ -84,6 +84,35 @@ test("extractJsonMatching finds the real JSON outside a ts fence containing JSON
 	eq(extractJsonMatching(text, validate), { consensus: ["x"] }, "payload outside the ts fence wins");
 });
 
+test("extractJsonMatching ignores schema-valid examples in non-JSON fences and nested inside rejected objects", () => {
+	const validate = (parsed: unknown): { consensus: string[] } | undefined => {
+		if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return undefined;
+		const obj = parsed as Record<string, unknown>;
+		return Array.isArray(obj.consensus) ? { consensus: obj.consensus.map(String) } : undefined;
+	};
+	const fencedExample = [
+		"Schema example:",
+		"```ts",
+		'const sample = {"consensus": ["example-only"]};',
+		"```",
+		"Actual answer:",
+		'{"consensus": ["real-answer"]}',
+	].join("\n");
+	eq(extractJsonMatching(fencedExample, validate), { consensus: ["real-answer"] }, "plain-text answer beats ts fence example");
+
+	const nestedExample = 'Wrapper: {"example": {"consensus": ["nested-fake"]}}\nReal: {"consensus": ["top-level-real"]}';
+	eq(extractJsonMatching(nestedExample, validate), { consensus: ["top-level-real"] }, "top-level answer beats nested example");
+});
+
+test("extractJsonMatching handles 64KB of unclosed braces in linear time", () => {
+	const huge = "{".repeat(64_000);
+	const start = performance.now();
+	const result = extractJsonMatching(huge, (v) => v);
+	const elapsedMs = performance.now() - start;
+	eq(result, undefined, "malformed braces return undefined");
+	if (elapsedMs > 200) throw new Error(`expected linear-time scan (<200ms), took ${elapsedMs.toFixed(1)}ms`);
+});
+
 test("mapWithConcurrencyLimit runs all tasks", async () => {
 	const inputs = [1, 2, 3, 4, 5];
 	const results = await mapWithConcurrencyLimit(inputs, 2, async (n) => n * 2);

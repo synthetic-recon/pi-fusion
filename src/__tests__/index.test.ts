@@ -128,7 +128,14 @@ test("/fusion on uses fusion.json / defaultPanel when session has no selectedIds
 			},
 		},
 		async (cwd) => {
-			const host = createFakeExtensionHost({ cwd });
+			const host = createFakeExtensionHost({
+				cwd,
+				modelRegistry: createFakeRegistry([
+					fakeModel("openai", "gpt-4.1"),
+					fakeModel("anthropic", "claude-sonnet-4-5"),
+					fakeModel("anthropic", "claude-opus-4-5"),
+				]),
+			});
 			registerFusionExtension(host.pi);
 			const handler = host.commands.get("fusion")?.handler;
 			if (!handler) throw new Error("expected /fusion command");
@@ -166,7 +173,14 @@ test("/fusion on toast matches the exact footer status (Bug #4)", async () => {
 			footerDisplay: "full",
 		},
 		async (cwd) => {
-			const host = createFakeExtensionHost({ cwd });
+			const host = createFakeExtensionHost({
+				cwd,
+				modelRegistry: createFakeRegistry([
+					fakeModel("test", "a"),
+					fakeModel("test", "b"),
+					fakeModel("test", "judge"),
+				]),
+			});
 			registerFusionExtension(host.pi);
 			const handler = host.commands.get("fusion")?.handler;
 			if (!handler) throw new Error("expected /fusion command");
@@ -443,7 +457,14 @@ test("/fusion-status reflects mode-only forced state and fusion.json panel", asy
 			judge: "test/j",
 		},
 		async (cwd) => {
-			const host = createFakeExtensionHost({ cwd });
+			const host = createFakeExtensionHost({
+				cwd,
+				modelRegistry: createFakeRegistry([
+					fakeModel("test", "a"),
+					fakeModel("test", "b"),
+					fakeModel("test", "j"),
+				]),
+			});
 			host.entries.push({
 				customType: "fusion-state",
 				data: { selectedIds: [], mode: "forced" },
@@ -467,6 +488,32 @@ test("/fusion-status reflects mode-only forced state and fusion.json panel", asy
 				{ key: "fusion", text: "Fusion forced • 2 panel • judge test/j" },
 				"status refresh publishes forced config footer",
 			);
+		},
+	);
+});
+
+test("/fusion-status falls back to current model when configured judge is removed", async () => {
+	await withProjectConfig(
+		{
+			panel: ["test/a", "test/b"],
+			judge: "removed/judge",
+		},
+		async (cwd) => {
+			const current = fakeModel("test", "current");
+			const host = createFakeExtensionHost({
+				cwd,
+				model: current,
+				modelRegistry: createFakeRegistry([fakeModel("test", "a"), fakeModel("test", "b"), current]),
+			});
+			registerFusionExtension(host.pi);
+			const handler = host.commands.get("fusion-status")?.handler;
+			if (!handler) throw new Error("expected /fusion-status command");
+			await handler("", host.ctx);
+
+			const summary = host.notifications.at(-1)?.text ?? "";
+			if (!summary.includes("Judge: test/current")) {
+				throw new Error(`expected fallback judge in /fusion-status, got: ${summary}`);
+			}
 		},
 	);
 });

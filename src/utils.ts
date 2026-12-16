@@ -51,9 +51,9 @@ export function extractJson<T>(text: string): T | undefined {
  * Extract the first JSON candidate from `text` that `validate` accepts. Candidate scan order:
  * 1. `trimmed` directly
  * 2. `json`-tagged fenced blocks
- * 3. balanced `{...}` spans in the whole text (so an example fence or an earlier `{}` cannot
- *    shadow the real payload later in the text)
- * 4. non-JSON fenced blocks (only if nothing earlier passed)
+ * 3. top-level balanced `{...}` spans outside fenced blocks (single O(n) pass; non-JSON fences
+ *    and nested objects inside rejected outer objects cannot shadow the real answer)
+ * 4. non-JSON fenced blocks (fallback only when nothing earlier passed)
  * 5. greedy `\{[\s\S]*\}` fallback
  */
 export function extractJsonMatching<T>(
@@ -76,7 +76,10 @@ export function extractJsonMatching<T>(
 		if (fromFence !== undefined) return fromFence;
 	}
 
-	const balanced = extractBalancedJsonMatching(trimmed, validate);
+	// Mask fenced blocks so non-JSON code fences (e.g. ```ts examples) cannot win
+	// ahead of a plain-text JSON answer outside the fences.
+	const outsideFences = fences.length > 0 ? maskRanges(trimmed, fences) : trimmed;
+	const balanced = extractTopLevelBalancedJsonMatching(outsideFences, validate);
 	if (balanced !== undefined) return balanced;
 
 	for (const fence of fences) {
@@ -85,10 +88,11 @@ export function extractJsonMatching<T>(
 		if (fromFence !== undefined) return fromFence;
 	}
 
-	// Last-resort greedy span (e.g. malformed inner braces in strings/prose).
-	const brace = trimmed.match(/\{[\s\S]*\}/);
-	if (brace) {
-		const parsed = tryParseJson(brace[0]);
+	// Last-resort greedy span on outside-fence text.
+	const firstBrace = outsideFences.indexOf("{");
+	const lastBrace = outsideFences.lastIndexOf("}");
+	if (firstBrace >= 0 && lastBrace > firstBrace) {
+		const parsed = tryParseJson(outsideFences.slice(firstBrace, lastBrace + 1));
 		if (parsed !== undefined) {
 			const accepted = validate(parsed);
 			if (accepted !== undefined) return accepted;
@@ -103,51 +107,90 @@ function matchJsonInText<T>(text: string, validate: (parsed: unknown) => T | und
 		const accepted = validate(parsed);
 		if (accepted !== undefined) return accepted;
 	}
-	return extractBalancedJsonMatching(text, validate);
+	return extractTopLevelBalancedJsonMatching(text, validate);
 }
 
-function extractFencedBlocks(text: string): Array<{ tag: string; content: string }> {
-	const blocks: Array<{ tag: string; content: string }> = [];
+interface FencedBlock {
+	tag: string;
+	content: string;
+	start: number;
+	end: number;
+}
+
+function extractFencedBlocks(text: string): FencedBlock[] {
+	const blocks: FencedBlock[] = [];
 	const fence = /```[ \t]*([A-Za-z0-9_+-]*)[ \t]*\r?\n?([\s\S]*?)```/g;
 	let match: RegExpExecArray | null;
 	while ((match = fence.exec(text)) !== null) {
-		blocks.push({ tag: (match[1] ?? "").toLowerCase(), content: match[2] ?? "" });
+		blocks.push({
+			tag: (match[1] ?? "").toLowerCase(),
+			content: match[2] ?? "",
+			start: match.index,
+			end: match.index + match[0].length,
+		});
 	}
 	return blocks;
 }
 
-function extractBalancedJsonMatching<T>(
+function maskRanges(text: string, ranges: ReadonlyArray<{ start: number; end: number }>): string {
+	let out = "";
+	let cursor = 0;
+	for (const range of ranges) {
+		if (range.start > cursor) out += text.slice(cursor, range.start);
+		out += "\n";
+		cursor = Math.max(cursor, range.end);
+	}
+	if (cursor < text.length) out += text.slice(cursor);
+	return out;
+}
+
+/**
+ * Single-pass O(n) scanner for maximal (top-level, non-nested) balanced `{...}` spans.
+ * Never restarts at inner `{` characters (preventing quadratic stalls on malformed text)
+ * and never yields objects nested inside a closed outer object (preventing nested examples
+ * inside a rejected outer object from shadowing a later top-level answer).
+ */
+function extractTopLevelBalancedJsonMatching<T>(
 	text: string,
 	validate: (parsed: unknown) => T | undefined,
 ): T | undefined {
-	for (let start = 0; start < text.length; start++) {
-		if (text[start] !== "{") continue;
-		let depth = 0;
-		let inString = false;
-		let escaped = false;
-		for (let i = start; i < text.length; i++) {
-			const ch = text[i]!;
-			if (inString) {
-				if (escaped) escaped = false;
-				else if (ch === "\\") escaped = true;
-				else if (ch === '"') inString = false;
-				continue;
+	const openStack: number[] = [];
+	const maximalSpans: Array<{ start: number; end: number }> = [];
+	let inString = false;
+	let escaped = false;
+
+	for (let i = 0; i < text.length; i++) {
+		const ch = text[i]!;
+		if (inString) {
+			if (escaped) escaped = false;
+			else if (ch === "\\") escaped = true;
+			else if (ch === '"') inString = false;
+			continue;
+		}
+		if (ch === '"') {
+			// Only track JSON strings while inside an open `{...}` candidate so a
+			// stray quote in surrounding prose (e.g. `don't` or `"example`) cannot
+			// swallow the real JSON object later in the response.
+			if (openStack.length > 0) inString = true;
+		} else if (ch === "{") {
+			openStack.push(i);
+		} else if (ch === "}") {
+			const start = openStack.pop();
+			if (start === undefined) continue;
+			const end = i + 1;
+			// Discard any closed spans strictly nested inside this larger closed span.
+			while (maximalSpans.length > 0 && maximalSpans[maximalSpans.length - 1]!.start > start) {
+				maximalSpans.pop();
 			}
-			if (ch === '"') {
-				inString = true;
-			} else if (ch === "{") {
-				depth++;
-			} else if (ch === "}") {
-				depth--;
-				if (depth === 0) {
-					const parsed = tryParseJson(text.slice(start, i + 1));
-					if (parsed !== undefined) {
-						const accepted = validate(parsed);
-						if (accepted !== undefined) return accepted;
-					}
-					break;
-				}
-			}
+			maximalSpans.push({ start, end });
+		}
+	}
+
+	for (const span of maximalSpans) {
+		const parsed = tryParseJson(text.slice(span.start, span.end));
+		if (parsed !== undefined) {
+			const accepted = validate(parsed);
+			if (accepted !== undefined) return accepted;
 		}
 	}
 	return undefined;
