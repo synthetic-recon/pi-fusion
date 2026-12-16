@@ -67,7 +67,7 @@ export function parseFusionConfig(text: string): FusionConfig {
 export function applyDefaults(config: FusionConfig, overrides: FusionConfigOverrides): ResolvedFusionConfig {
 	const merged: FusionConfig = {
 		...config,
-		...(overrides.max_completion_tokens ? { maxCompletionTokens: overrides.max_completion_tokens } : {}),
+		...(overrides.max_completion_tokens !== undefined ? { maxCompletionTokens: overrides.max_completion_tokens } : {}),
 		...(overrides.temperature !== undefined ? { temperature: overrides.temperature } : {}),
 		...(overrides.panel_tools !== undefined ? { panelTools: overrides.panel_tools } : {}),
 		...(overrides.max_tool_calls !== undefined ? { maxToolCalls: overrides.max_tool_calls } : {}),
@@ -117,9 +117,12 @@ export function resolveEffectiveConfig(
 		} else {
 			const selected = readNamedPanel(normalized, rawDefault);
 			if (selected.ok) {
+				const legacyRaw = { ...normalized };
+				delete legacyRaw.defaultPanel;
 				return {
 					ok: true,
 					config: applyDefaults(applyNamedPanel(normalized, selected.panel), overrides),
+					legacyConfig: applyDefaults(legacyRaw, overrides),
 					profileName: rawDefault,
 					source: "default",
 					warnings,
@@ -198,8 +201,8 @@ function readNamedPanel(
 	return {
 		ok: true,
 		panel: {
-			models: [...value.models] as string[],
-			...(value.judge !== undefined ? { judge: value.judge as string } : {}),
+			models: (value.models as string[]).map((model) => model.trim()),
+			...(value.judge !== undefined ? { judge: (value.judge as string).trim() } : {}),
 			...(value.panelReasoning !== undefined ? { panelReasoning: value.panelReasoning as ThinkingLevel } : {}),
 			...(value.judgeReasoning !== undefined ? { judgeReasoning: value.judgeReasoning as ThinkingLevel } : {}),
 		},
@@ -244,7 +247,7 @@ export function generateConfigExample(panel?: string[], judge?: string): FusionC
 					"openai/gpt-4.1",
 					"google/gemini-2.5-pro",
 				],
-				judge: judge ?? "anthropic/claude-opus-4-5",
+				judge: judge ?? "anthropic/claude-opus-4-8",
 				panelReasoning: "medium",
 				judgeReasoning: "high",
 			},

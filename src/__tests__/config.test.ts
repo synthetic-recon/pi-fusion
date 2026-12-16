@@ -54,6 +54,60 @@ test("defaultPanel selects a named panel and applies role overrides independentl
 	eq(result.config.judge, "openai/gpt-5.5", "default judge selected");
 	eq(result.config.panelReasoning, "high", "named panel reasoning overrides top-level effort");
 	eq(result.config.judgeReasoning, "medium", "omitted named judge effort inherits top-level effort");
+	eq(result.legacyConfig?.panel, ["legacy/panel"], "legacy fallback panel is normalized in the same pass");
+	eq(result.legacyConfig?.judge, "legacy/judge", "legacy fallback judge is available without a second call");
+	eq(result.legacyConfig?.panelReasoning, "low", "legacy fallback keeps normalized top-level panel reasoning");
+	eq(result.legacyConfig?.judgeReasoning, "medium", "legacy fallback keeps normalized top-level judge reasoning");
+});
+
+test("legacy and explicit selections do not attach a legacy fallback config", () => {
+	const legacy = resolveEffectiveConfig({ panel: ["legacy/panel"] });
+	if (!legacy.ok) throw new Error(legacy.error.message);
+	eq(legacy.legacyConfig, undefined, "legacy selection omits legacyConfig");
+
+	const explicit = resolveEffectiveConfig(namedConfig, {}, "fast");
+	if (!explicit.ok) throw new Error(explicit.error.message);
+	eq(explicit.legacyConfig, undefined, "explicit selection omits legacyConfig");
+});
+
+test("defaultPanel legacy fallback receives the same runtime overrides in one pass", () => {
+	const result = resolveEffectiveConfig(namedConfig, { max_completion_tokens: 0, max_tool_calls: 12 });
+	if (!result.ok) throw new Error(result.error.message);
+
+	eq(result.config.maxCompletionTokens, 0, "default selection keeps a zero completion override");
+	eq(result.legacyConfig?.maxCompletionTokens, 0, "legacy fallback keeps a zero completion override");
+	eq(result.legacyConfig?.maxToolCalls, 12, "legacy fallback keeps tool call overrides");
+});
+
+test("named panel model ids and judge are trimmed after validation", () => {
+	const config: FusionConfig = {
+		panels: {
+			spaced: {
+				models: [" openai/gpt-5.5 ", "\tanthropic/claude-sonnet-5\n"],
+				judge: " openai/gpt-5.5 ",
+			},
+		},
+	};
+	const result = resolveEffectiveConfig(config, {}, "spaced");
+	if (!result.ok) throw new Error(result.error.message);
+
+	eq(result.config.panel, ["openai/gpt-5.5", "anthropic/claude-sonnet-5"], "model ids are trimmed");
+	eq(result.config.judge, "openai/gpt-5.5", "named judge is trimmed");
+});
+
+test("named panel rejects whitespace-only model ids and judges", () => {
+	const config = {
+		panels: {
+			blankModel: { models: ["   "] },
+			blankJudge: { models: [" valid/model "], judge: "   " },
+		},
+	} as FusionConfig;
+
+	for (const name of ["blankModel", "blankJudge"]) {
+		const result = resolveEffectiveConfig(config, {}, name);
+		if (result.ok) throw new Error(`expected ${name} to fail`);
+		eq(result.error.code, "invalid_named_panel", `${name} error code`);
+	}
 });
 
 test("legacy-only config remains unchanged apart from numeric defaults", () => {
@@ -196,6 +250,20 @@ test("effective selection preserves applyDefaults overrides and numeric config",
 test("applyDefaults remains backward compatible when called directly", () => {
 	const result = applyDefaults({ panel: ["legacy/panel"] }, {});
 	eq(result.panel, ["legacy/panel"], "direct legacy use remains supported");
+});
+
+test("max_completion_tokens zero override is preserved as an explicit value", () => {
+	const defaults = applyDefaults({ maxCompletionTokens: 4096 }, { max_completion_tokens: 0 });
+	eq(defaults.maxCompletionTokens, 0, "zero completion override beats the default");
+
+	const result = resolveEffectiveConfig({ maxCompletionTokens: 4096 }, { max_completion_tokens: 0 });
+	if (!result.ok) throw new Error(result.error.message);
+	eq(result.config.maxCompletionTokens, 0, "effective config preserves zero completion tokens");
+});
+
+test("generated config uses the current Anthropic judge fallback", () => {
+	const example = generateConfigExample();
+	eq(example.panels?.default.judge, "anthropic/claude-opus-4-8", "fallback judge matches README");
 });
 
 test("generated config uses a resolvable named default panel", () => {
