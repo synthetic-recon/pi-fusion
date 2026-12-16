@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed reasoning effort being silently ignored on real providers by switching panel and judge calls from `ModelRegistry.complete()` / `@earendil-works/pi-ai/compat` to Pi 1.x `ModelRegistry.streamSimple()`. This also enables virtual models, header-only/ambient auth, `null` header suppression, and `cacheRetention: "none"` for single-turn calls.
+- Raised the minimum Pi peer requirement to `>=1.0.0` and removed the deprecated `@earendil-works/pi-ai/compat` runtime import and the Anthropic temperature `Model<"anthropic-messages">` cast (now uses `hasApi()`).
+- Fixed `/fusion-setup` and mode-switch bugs: saving no longer wipes configured panels/profiles after `/fusion on`/`off`, saving while `off` no longer silently re-enables Fusion, `/fusion on`'s toast now matches the footer, an explicit `"none"` tool override and unset judge fallback are respected, and `/fusion --panel <name> on|off|available` no longer conflicts.
+- `/fusion-report` now surfaces full diagnostics: truncation `[INCOMPLETE]` badges, token/reasoning usage, tool counts, warnings, judge truncation, and failed-model details on total failure.
+- Panel + judge token/cost usage is now reported to Pi's session cost accounting (`AgentToolResult.usage`). The `fusion` tool is marked `exposure: "model-only"` and returns `isError: true` on hard failures, panel tools receive `def.prepareArguments`, `/fusion-setup` is guarded with `ctx.mode === "tui"`, and one-shot `--panel` cleanup moved to `agent_settled`.
+- Hardened judge JSON extraction (`extractJson`) and restricted `context_mode="recent"` dump filtering to assistant turns.
+
 ## 0.9.3
 
 - The `/fusion-init` fallback template now suggests `anthropic/claude-sonnet-5-5` instead of `anthropic/claude-sonnet-4-5`, which Anthropic retires on 2026-11-30. Pi's model metadata marks Sonnet 5.5 as not accepting `temperature`, so fusion already omits it for that model.

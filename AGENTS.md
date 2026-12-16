@@ -24,19 +24,31 @@ blind spots). See `README.md` for user-facing behavior and `docs/proposals/` for
 
 **Extension shape.** `src/index.ts` `export default function (pi: ExtensionAPI)` is the entry point.
 It registers the `fusion` tool, the `/fusion*` commands, and lifecycle handlers (`input`,
-`tool_call`, `session_start`/`session_tree`/`model_select`). Everything is wired against pi's peer
-packages — `@earendil-works/pi-ai` (`complete`, model/message types), `pi-coding-agent`
-(`ExtensionAPI`/`ExtensionContext`, `ModelRegistry`, tool factories), `pi-tui` (TUI components),
-and `typebox` (tool param schemas). **Verify any pi API against its installed `.d.ts` before
-using it** — much of it is typed-only and not in the written docs.
+`tool_call`, `session_start`/`session_tree`/`model_select`, `agent_settled`). Everything is wired
+against pi's peer packages — `@earendil-works/pi-ai` (model/message types, `hasApi`),
+`pi-coding-agent` (`ExtensionAPI`/`ExtensionContext`, `ModelRegistry`, tool factories), `pi-tui`
+(TUI components), and `typebox` (tool param schemas). The peer floor is **Pi ≥ 1.0.0**; the
+deprecated `@earendil-works/pi-ai/compat` runtime entrypoint is no longer imported. **Verify any pi
+API against its installed `.d.ts` before using it** — much of it is typed-only and not in the
+written docs.
 
-**The pipeline** (`src/fusion.ts` `runFusion`): resolve panel + judge (`models.ts`
+**The pipeline** (`src/fusion.ts` `runFusion`): resolve panel + judge (`selection.ts`
 `resolvePanelAndJudge`) → run the panel concurrently (`utils.ts` `mapWithConcurrencyLimit`,
 `PANEL_CONCURRENCY`) through `llm.ts` (`callModelText`, or `callModelWithTools` when panel tools are
 enabled) → if ≥2 panelists succeed, the judge produces a JSON analysis parsed by `utils.extractJson`
 → assembled into `FusionDetails` (`types.ts`). Partial failure degrades gracefully (single success
-skips the judge; all-failed is classified). `format.ts` renders the diagnostic report for
-`/fusion-report`.
+skips the judge; all-failed is classified).
+
+**Deepened modules.**
+
+- `src/selection.ts` — unified config/session/model/judge selection & persistence; replaces
+  `src/models.ts` plus the scattered state helpers that used to live in `index.ts`.
+- `src/llm.ts` — deep Pi provider adapter using `ModelRegistry.streamSimple()`, `hasApi()`, and
+  the panel/judge prompts it absorbed (`src/prompts.ts` removed). Owns prototype-safe
+  `panelToolContext`, calls `def.prepareArguments` for panel tools, and accumulates usage across
+  multi-turn tool loops.
+- `src/format.ts` — unified presentation module for the footer status, `/fusion-status`,
+  `/fusion-report`, the `/fusion-setup` toast, and the compact tool result.
 
 **Config + precedence.** `config.ts` `loadConfig` reads project `.pi/fusion.json` (trusted projects
 only) then global `~/.pi/agent/fusion.json`; `applyDefaults` fills every numeric knob and returns a
@@ -47,14 +59,17 @@ params, so the invoking model can't pick them. Effective precedence: session sel
 
 **Session state.** There is no key/value store: state is appended as custom session entries via
 `pi.appendEntry("fusion-state", …)` and read back by scanning `ctx.sessionManager.getBranch()`
-(`restoreSessionState`). The footer, `/fusion-status`, `/fusion on`, forced input, and session options derive from `effectivePanel`
-(session → falls back to `fusion.json`). Modes (`available`/`forced`/`off`) live in that state.
+(`selection.ts` owns restoration). The footer, `/fusion-status`, `/fusion on`, forced input, and
+session options derive from `effectivePanel` (session → falls back to `fusion.json`). Modes
+(`available`/`forced`/`off`) live in that state.
 
 **Panel tools (multi-turn).** `tools.ts` builds tool definitions only from pi's hard-coded
 `create*ToolDefinition` factories (an allowlist) — this is the recursion guarantee: the `fusion`
 tool can never leak into a panel's tool list. `llm.ts` `callModelWithTools` runs the bounded loop
-(cap, repeat/error circuit breaker, output truncation via `utils.truncateToBytes`). Mutating tools
-(`bash`/`edit`/`write`) are off by default, require consent, and serialize the panel.
+(cap, repeat/error circuit breaker, output truncation via `utils.truncateToBytes`), builds a
+prototype-safe `panelToolContext`, calls each tool's `def.prepareArguments`, and accumulates usage
+across turns. Mutating tools (`bash`/`edit`/`write`) are off by default, require consent, and
+serialize the panel.
 
 **Setup UI.** `src/ui.ts` `selectFusionSetup` is a custom `ctx.ui.custom` TUI: a two-section
 (models `SelectList` + config) screen with independent panel (`p`) and judge (`j`) toggles. The
@@ -65,8 +80,9 @@ unit-tested; the TUI rendering is not.
 
 - **Documented pi-API workarounds live in `docs/pi-api-notes.md`** and carry `// pi gap:` comments
   at each site (e.g. `setSelectListItems` writes SelectList's private arrays behind a loud guard;
-  `getSupportsTemperature` narrows via the `model.api` discriminant with a precise — not `any` —
-  cast). Don't "clean these up" without reading that file; some are unavoidable until pi adds APIs.
+  `getSupportsTemperature` uses `hasApi(model, "anthropic-messages")` plus the exact
+  `github-copilot/gpt-5.6-sol` / `codex` exclusions). Don't "clean these up" without reading that
+  file; some are unavoidable until pi adds APIs.
 - **Releases are automated.** Bump `package.json`/`package-lock.json`, add a `## X.Y.Z` section to
   `CHANGELOG.md`, then push the `vX.Y.Z` tag — `.github/workflows/release.yml` runs check+test,
   publishes to npm (OIDC trusted publishing, no token), and creates a GitHub Release from that
