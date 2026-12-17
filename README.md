@@ -1,131 +1,135 @@
-# pi-fusion
+<p align="center">
+  <img src="https://raw.githubusercontent.com/synthetic-recon/pi-fusion/main/assets/fusion.png" alt="pi-fusion" width="460">
+</p>
 
-Multi-model deliberation for [pi](https://pi.dev/), inspired by [OpenRouter Fusion](https://openrouter.ai/blog/announcements/fusion-beats-frontier/).
+<h1 align="center">pi-fusion</h1>
 
-pi-fusion sends your prompt to several of the models you're already authed for, then has a judge model compare their answers. The judge's analysis (where the models agree, disagree, or each missed something) goes back to your active model, which writes the final answer. It needs no configuration to start.
+<p align="center">
+  Get a second and third opinion from the AI models you already use in <a href="https://pi.dev/">pi</a>.<br>
+  Inspired by <a href="https://openrouter.ai/blog/announcements/fusion-beats-frontier/">OpenRouter Fusion</a> — no extra accounts or config required.
+</p>
 
-## When it helps
+<p align="center">
+  <a href="https://www.npmjs.com/package/pi-fusion"><img alt="npm version" src="https://img.shields.io/npm/v/pi-fusion"></a>
+  <a href="https://www.npmjs.com/package/pi-fusion"><img alt="npm weekly downloads" src="https://img.shields.io/npm/dw/pi-fusion"></a>
+  <a href="LICENSE"><img alt="MIT license" src="https://img.shields.io/badge/license-MIT-green"></a>
+</p>
 
-Running several models is slower and costs more tokens than one, so it's worth it when a second or third opinion changes the outcome: research, architecture trade-offs, critiques, and decisions that are expensive to get wrong. For routine edits it adds little. By default fusion only runs when the active model judges a task worth it, so most prompts are unaffected.
+---
 
-What you get from a panel that you don't from one model:
+Sometimes one model isn't enough—especially for architecture trade-offs, code reviews, research, or decisions that are expensive to get wrong.
 
-- Agreement across independent models is a stronger signal than one model's confidence.
-- Disagreement is reported per model rather than averaged away, so you can see what's actually contested.
-- A single model has consistent blind spots. Models from different providers tend not to share them, so the panel covers points any one model misses.
-
-## What it does
-
-When the `fusion` tool runs, pi:
-
-1. Picks a panel of authed models (a diverse auto-selection by default, or your configured panel).
-2. Sends your prompt to every panel model in parallel.
-3. Sends all panel responses to a judge model, which returns structured analysis:
-   - **consensus**: points most models agree on (treat as higher-confidence)
-   - **contradictions**: where models disagree, with each model's stance
-   - **partial_coverage**: points only some models raised
-   - **unique_insights**: ideas raised by a single model
-   - **blind_spots**: topics no panel model addressed
-4. Your active model receives the analysis plus short excerpts of each panel answer and writes the final answer. If only one panel model succeeds, that full response is returned directly. Full multi-panel text stays in `/fusion-report`.
-
-## Install
-
-```bash
-pi install npm:pi-fusion                            # from npm
-pi install git:github.com/synthetic-recon/pi-fusion # from GitHub
-pi install /path/to/pi-fusion                       # from a local checkout
-```
-
-After installing or updating in a running session, run `/reload`.
-
-There's no build step; pi loads the TypeScript directly via [jiti](https://github.com/unjs/jiti). Requires Node ≥ 22.19.0 and Pi ≥ 1.0.0.
+**pi-fusion** sends your question to a panel of the models you're already logged into in Pi, then has a judge model compare their answers side by side. Your active model gets a breakdown of where the panel agreed, where they disagreed, and what everyone missed—then writes a sharper final answer.
 
 ## Quick start
 
+Install it in Pi and reload:
+
+```bash
+pi install npm:pi-fusion
 ```
-# 1. (optional) pick your panel and judge interactively
+
+Then run `/reload` if you already have a session open. (Requires Node ≥ 22.19.0 and Pi ≥ 1.0.0.)
+
+You can start using it right away—no config needed:
+
+```text
+# Let Pi decide when a panel helps (the default), or just ask for it:
+Use fusion to compare Postgres vs SQLite for a local-first desktop app.
+
+# Force fusion for a single prompt:
+/fusion Should we split this monorepo or keep one deployable service?
+
+# Pick your own panel, judge, reasoning, and tools interactively:
 /fusion-setup
-
-# 2. just ask; the model decides when fusion is worth it (this is the default)
-Use fusion to compare REST vs GraphQL for a new public API.
-
-# 3. or force every prompt through fusion for the session
-/fusion on   # needs fusion.json / defaultPanel / /fusion-setup; auto-select is not enough
 ```
 
-Check what's active any time with `/fusion-status`.
+By default, pi-fusion automatically picks a diverse panel from the providers you're already authenticated with and only runs when a task actually benefits from multiple perspectives. Routine prompts stay fast and untouched.
 
-No setup is required: with no panel configured, fusion auto-selects a diverse set of your authed models, and the default mode is `available` (the model calls fusion when a task benefits from it).
+## How it works
 
-## Usage
+1. **Gather perspectives:** Your prompt goes out to each model on the panel in parallel.
+2. **Compare, don't average:** A judge model reads every answer and separates them into **consensus**, **contradictions** (with each model's stance), **partial coverage**, **unique insights**, and **blind spots**.
+3. **Synthesize:** Your active model reads the judge's analysis (plus short excerpts) and answers you in its normal voice.
 
-### As a tool
+Here's the kind of signal a panel surfaces that a single model usually misses:
 
-By default fusion is `available`, so the model can call it whenever a task genuinely benefits from multiple perspectives. Just ask:
+> **Prompt:** *"Should we use JWTs or opaque server sessions for our B2B SaaS web app?"*
+>
+> - **Consensus:** All 3 models recommend opaque, HttpOnly cookie sessions with a fast store (Redis/Postgres) for browser auth because instant revocation matters in B2B.
+> - **Contradictions:** One model suggests short-lived JWTs for internal API-to-API calls; another warns that mixes two auth mechanisms too early.
+> - **Unique insight:** Only one model flags SAML/SSO session-timeout compliance requirements for enterprise customers.
+> - **Blind spots:** None of the panelists mentioned CSRF protection details or session rotation on privilege changes.
 
-```
-Use fusion to evaluate whether we should migrate to the Next.js App Router.
-```
+Want to read every word the panel and judge wrote—along with token usage, truncation flags, and any model errors? Run `/fusion-report <prompt>` to drop the full diagnostic report right into your editor.
 
-### Session modes
+## Everyday usage
 
-```
-/fusion on        # force every prompt through fusion (alias: forced); uses the session, fusion.json, or defaultPanel
-/fusion available # enable fusion; the model decides when to use it (alias: auto)
-/fusion off       # disable fusion and block fusion tool calls for the session (alias: disable)
-/fusion           # no argument: toggle between available and forced
-```
+### Three session modes
 
-Typing `/fusion ` offers `on` / `available` / `off` as argument completions. Mode is saved in the session and restored on `/resume`.
+- **Available (default):** Pi calls fusion only when a question genuinely benefits from multiple viewpoints.
+- **Forced (`/fusion on`):** Every normal prompt goes through fusion for the rest of the session. Requires a panel from `/fusion-setup` or `fusion.json` (auto-select isn't enough).
+- **Off (`/fusion off`):** Turns fusion completely off for the session and blocks the `fusion` tool.
 
-### Force fusion for one prompt
+Running `/fusion` with no arguments toggles between `available` and `forced`. Your mode is saved in the session and restored when you `/resume`.
 
-Run a single prompt through fusion without changing the session mode:
+### One-off runs & named panels
 
-```
-/fusion <prompt>
-/fusion --panel quality <prompt>
-```
+Force fusion for just one prompt without changing your session mode:
 
-The active model calls fusion, then writes the final answer itself in its normal voice. `--panel <name>` selects a configured named panel for the first `fusion` call in that interactive agent run only; the next run (or a later fusion call in the same run) returns to the session/default selection. This stateful `/fusion --panel` form requires interactive mode. In print mode, use `/fusion-report --panel <name> <prompt>` to run the named panel directly.
-
-### Adding conversation context
-
-**All fusion config is yours** — panel, judge, tool access, max tool calls, temperature, and token budgets are set via `/fusion-setup` (session) or `fusion.json`, and the model invoking the tool cannot pick or override any of them. It only supplies the prompt (and may choose whether to include recent conversation context).
-
-Panel and judge calls do **not** see the whole pi conversation thread. When prior context matters, either put the relevant details in the prompt, or ask fusion to include recent turns:
-
-```json
-{
-  "prompt": "Evaluate the architecture decision we just discussed.",
-  "context_mode": "recent",
-  "context_turns": 6
-}
+```text
+/fusion Critique this migration plan for zero-downtime risks.
+/fusion --panel fast Compare Zod vs Valibot for bundle size.
 ```
 
-`context_mode` defaults to `"none"`. `context_turns` is clamped to 1–10 (default 4). The judge sees the same context-expanded task the panel saw, plus the panel responses. Recent context skips prior fusion-state entries, fusion tool results, and assistant messages that are fusion details so those dumps are not sent to every panelist again.
+`--panel <name>` switches to one of your named panels from `fusion.json` for the first fusion call in that turn, then returns to your normal setup automatically.
 
-## Configuration
+### Sharing conversation context
 
-Configuration is optional. To pin a panel and judge, create either:
+Panel models only see the question you send them, not your whole chat thread. If earlier turns matter, either include the relevant details in your prompt or ask Pi to pull in recent context—it will include the last few turns automatically while skipping older fusion dumps so you don't re-pay for them.
+
+### Footer status
+
+Fusion plays nicely with other footer extensions—it adds a compact status badge instead of taking over your footer. In `available` mode it stays terse (`Fusion available • 3 panel`), in `off` mode it shows `Fusion off`, and when forced on (`/fusion on`) it shows your active named panel, reasoning levels, judge, and tools.
+
+## Commands
+
+| Command | What it does |
+|---------|--------------|
+| `/fusion` | Toggle between `available` and `forced` mode. |
+| `/fusion on` \| `available` \| `off` | Set the session mode (aliases: `forced`, `auto`, `disable`). |
+| `/fusion <prompt>` | Force fusion for a single prompt. |
+| `/fusion --panel <name> <prompt>` | Run a single prompt using a named panel from `fusion.json`. |
+| `/fusion-setup` | Interactively pick panel models, judge, reasoning, tools, and status display. |
+| `/fusion-status` | Show your active mode, panel, judge, reasoning, and tool settings. |
+| `/fusion-report [--panel <name>] <prompt>` | Run fusion directly and open the full panel/judge diagnostic report in your editor (also works in `-p` print mode). |
+| `/fusion-init` | Create a starter `.pi/fusion.json` seeded with your authenticated models. |
+
+<details>
+<summary><strong><code>/fusion-setup</code> keyboard shortcuts</strong></summary>
+
+The setup screen has two tabs—**Models** and **Config**—with your live panel and judge shown at the top. Press **Tab** to switch sections, **Enter** to save, and **Esc** to cancel.
+
+- **Models:** `↑`/`↓` move · `p` toggle panel · `j` toggle judge (independent of the panel; leave unset for automatic fallback) · `c` clear panel · `/` search.
+- **Config:** `↑`/`↓` move · `Space` or `←`/`→` change a setting (**Named panel**, **Panel reasoning**, **Judge reasoning**, **Panel tools**, **Max tool calls**, **Fusion status**).
+
+Saving writes a snapshot to the current session (restored on `/resume`) so later edits to `fusion.json` won't unexpectedly change an active session.
+
+</details>
+
+## Configuration (optional)
+
+Everything works out of the box, but if you want pinned models or reusable presets (like `quality` vs `fast`), run `/fusion-init` or create either:
 
 - `~/.pi/agent/fusion.json` (global)
-- `<cwd>/.pi/fusion.json` (project-local, overrides global; loaded only for trusted projects)
-
-Generate a project-local template with `/fusion-init`, or write one by hand. Named panels let you keep reusable cost/quality trade-offs without editing the file between runs:
+- `<cwd>/.pi/fusion.json` (project-local, overrides global in trusted projects)
 
 ```json
 {
   "defaultPanel": "quality",
-  "panelReasoning": "medium",
-  "judgeReasoning": "high",
   "panels": {
     "quality": {
-      "models": [
-        "openai/gpt-5.5",
-        "z-ai/glm-5.2",
-        "moonshotai/kimi-2.7"
-      ],
+      "models": ["openai/gpt-5.5", "z-ai/glm-5.2", "moonshotai/kimi-2.7"],
       "judge": "anthropic/claude-opus-4-8",
       "panelReasoning": "high",
       "judgeReasoning": "max"
@@ -135,128 +139,86 @@ Generate a project-local template with `/fusion-init`, or write one by hand. Nam
       "judge": "openai/gpt-5.5-mini",
       "panelReasoning": "low"
     }
-  },
-  "maxPanelModels": 3,
-  "maxPanelOutputTokens": 2048,
-  "maxCompletionTokens": 4096,
-  "temperature": 0.3,
-  "panelTools": "none",
-  "maxToolCalls": 16,
-  "footerDisplay": "full"
+  }
 }
 ```
 
+Your panel, judge, reasoning, tool access, and token budgets are always yours to control—the invoking model can never override them.
+
+<details>
+<summary><strong>Full <code>fusion.json</code> options, precedence, and model resolution</strong></summary>
+
 | Field | Default | Description |
 |-------|---------|-------------|
-| `panels` | none | Reusable named panels. Each entry requires `models` and may set `judge`, `panelReasoning`, and `judgeReasoning`. |
-| `defaultPanel` | none | Named panel used when there is no one-shot or session selection. An invalid default warns and falls through to legacy or auto selection. |
-| `panel` | auto-diverse | Legacy top-level model identifiers in `provider/id` form. Still supported; only authed models are used. |
-| `judge` | configured judge → current model → first panel model | Legacy/default judge model identifier in `provider/id` form. Named panels inherit it when they omit `judge`. A cleared judge in a session snapshot falls back through the configured judge, then the current model, then the first panel model. |
-| `panelReasoning` | provider default | Reasoning effort for panel calls: `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. Named panels may override it. |
-| `judgeReasoning` | provider default | Independent reasoning effort for judge synthesis, using the same levels. Named panels may override it. |
-| `maxPanelModels` | 3 | Max panel size (1–8). |
-| `maxPanelOutputTokens` | 2048 | Max tokens per panel response. |
-| `maxCompletionTokens` | 4096 | Max tokens for the judge analysis. |
-| `temperature` | 0.3 | Sampling temperature for panel and judge calls. |
-| `panelTools` | `"none"` | Panel tool access: `"none"`, `"readonly"` (read/grep/find/ls), `"all"` (adds bash/edit/write), or an explicit tool-name list (e.g. `["read", "grep"]`). The list form is **config-file only**. Selecting `none` in `/fusion-setup` explicitly disables a configured value for the session. |
-| `maxToolCalls` | 16 | Max tool-call steps **per panel model** when tools are on (1–100). Models batch several calls per turn, so this is the per-agent budget; total ≈ panel size × this. |
-| `panelToolsConsent` | `false` | Pre-authorize mutating tools in non-interactive (`-p`) runs. |
-| `footerDisplay` | `"full"` | Fusion status verbosity: `"full"` includes mode, active named panel, panel count, reasoning, judge, and tools **while Fusion is forced on** (`/fusion on`); `available` collapses to `Fusion available • N panel`, and `off` renders `Fusion off` (with no panel count), so a configured panel stops crowding the footer in sessions that never run it. `"compact"` always shows mode + panel count; `"off"` clears only Fusion's keyed status. The legacy key name is retained for compatibility. |
+| `panels` | none | Named panel presets. Each needs `models` and may set `judge`, `panelReasoning`, and `judgeReasoning`. |
+| `defaultPanel` | none | Named panel used when no `--panel` or `/fusion-setup` snapshot is active. |
+| `panel` | auto-diverse | Top-level model list in `provider/id` form (still supported alongside `panels`). |
+| `judge` | configured → current → first panelist | Default judge model in `provider/id` form. Named panels inherit this if they omit `judge`. |
+| `panelReasoning` | provider default | Reasoning effort for panelists: `minimal`, `low`, `medium`, `high`, `xhigh`, or `max`. |
+| `judgeReasoning` | provider default | Independent reasoning effort for the judge, using the same levels. |
+| `maxPanelModels` | `3` | Maximum panel size (`1`–`8`). |
+| `maxPanelOutputTokens` | `2048` | Max output tokens per panel response. |
+| `maxCompletionTokens` | `4096` | Max output tokens for the judge analysis. |
+| `temperature` | `0.3` | Sampling temperature (automatically omitted for models that reject it). |
+| `panelTools` | `"none"` | Panel tool access: `"none"`, `"readonly"`, `"all"`, or an explicit tool list like `["read", "grep"]` (list form is config-file only). |
+| `maxToolCalls` | `16` | Max tool calls **per panel model** (`1`–`100`). |
+| `panelToolsConsent` | `false` | Pre-authorize mutating tools (`bash`/`edit`/`write`) in non-interactive (`-p`) runs. |
+| `footerDisplay` | `"full"` | Footer verbosity: `"full"` (expands while forced on), `"compact"` (mode + count), or `"off"`. |
 
-**Precedence.** Everything resolves one-shot `--panel` selection → session snapshot (`/fusion-setup`) → `defaultPanel` → legacy top-level `panel`/`judge` → auto-selection. Project-local config replaces global config rather than merging with it. An explicit unknown, malformed, empty, or unusable named panel fails before any provider call; an invalid `defaultPanel` warns and continues through legacy/auto selection. The invoking model can't override any of this (the tool takes only the prompt + optional context controls).
+**Precedence:** one-shot `--panel` → `/fusion-setup` session snapshot → `defaultPanel` → top-level `panel`/`judge` → diverse auto-selection. Project-local `.pi/fusion.json` replaces global config rather than merging with it. Choosing `none` for panel tools or `default` for reasoning in `/fusion-setup` explicitly overrides your config file for that session.
 
-**How models are resolved.** Reference models as `provider/id` (e.g. `openai/gpt-5.5`); a bare `id` matches by exact id across providers. Only authed models are used; a configured model that isn't authed is skipped with a warning. With no panel configured, fusion auto-selects a diverse set spread across providers. The judge resolves as configured judge → current model → first panel model (a cleared session judge falls back through the same chain).
+**Model & reasoning resolution:** Only authenticated models are used; unauthed models are skipped with a warning (explicit `--panel` fails closed before making provider calls). If a model doesn't support a requested reasoning level, that model runs without the requested effort and Fusion reports a warning instead of silently substituting another level.
 
-**Reasoning support.** Fusion asks Pi which provider-neutral reasoning levels each model supports. If a requested level is unsupported, that model runs without the requested reasoning and Fusion reports a non-fatal warning; it does not silently substitute another level. Panel reasoning is preserved across every tool-loop turn and forced finalization. Judge reasoning is used only when at least two panel models succeed and synthesis runs. Reasoning can increase latency, token use, and provider cost.
+</details>
 
-### Panel tools (multi-turn)
+## Letting panel models inspect your code
 
-By default panel models answer in a single turn with no tools. Enable tools to let each panel model **gather evidence before answering** (read files, grep, search) across multiple internal turns (bounded by `maxToolCalls`), then return its answer. The judge stays tool-free.
+By default, panel models answer in one turn with no tools. If you want panelists to read files and search the repo before giving their opinion, enable **panel tools** in `/fusion-setup` or `fusion.json`:
 
-- **`readonly`** (`read`, `grep`, `find`, `ls`): safe; no mutation.
-- **`all`**: adds `bash`, `edit`, `write`. **Off by default** and requires consent (the `/fusion-setup` picker prompts; non-interactive runs need `"panelToolsConsent": true`). Because several models run concurrently, mutating runs **serialize the panel** so they can't clobber each other's writes. Without consent, `all` downgrades to read-only.
+- **`readonly`** (`read`, `grep`, `find`, `ls`): safe, read-only codebase exploration.
+- **`all`** (adds `bash`, `edit`, `write`): off by default and requires explicit confirmation (or `"panelToolsConsent": true` in `-p` print mode). Mutating runs automatically serialize the panel—one model at a time—so models can't clobber each other's edits. Without consent, `all` safely downgrades to `readonly`.
 
-Set tools and Fusion status display in `/fusion-setup` (Config section) or in `fusion.json` (`panelTools`, `maxToolCalls`, `footerDisplay`). Selecting `none` in `/fusion-setup` explicitly disables a config-file `panelTools` value for that session snapshot. These are user configuration only — the invoking model has no tool parameters to override them.
+The judge stays tool-free, and panel models can never invoke `fusion` recursively.
 
-Fusion contributes status through Pi's keyed status API; it does not own or replace the footer. The built-in footer or any third-party footer extension can render Fusion alongside other extension statuses. The panel/judge/reasoning detail is only shown while Fusion is forced on: `available` renders as `Fusion available • N panel` and `off` renders as `Fusion off`.
-
-> **Note:** enabling panel tools means **file contents (and command output for `all`) are sent to every panel model's provider**. Only enable it where that's acceptable.
+> **Privacy note:** Enabling panel tools sends file contents (and command output for `all`) to every panel model's provider. Only turn it on when that's okay for your repo.
 
 ## FAQ
 
-**Does fusion run on every prompt?**
+**Does this cost more tokens?**
 
-No. By default the mode is `available`, so the active model only calls fusion when a task benefits from multiple perspectives. Routine prompts are untouched. Use `/fusion on` to force it on every prompt, or `/fusion off` to disable it for the session.
+Yes, whenever Fusion runs—each panel model makes its own request, plus one judge call. That's why it's opt-in per prompt by default. Every panel and judge call is reported back into Pi's session cost totals automatically, and you can tune spend with `maxPanelModels`, `maxPanelOutputTokens`, `maxCompletionTokens`, and reasoning levels.
 
-**Does it cost more tokens / money?**
+**Why didn't Fusion run when I expected it to?**
 
-Yes, when it runs. Each panel model is a separate completion, plus one judge call. This is why it's opt-in per task by default. Tune cost with `maxPanelModels`, `maxPanelOutputTokens`, `maxCompletionTokens`, and the two reasoning settings. Higher reasoning effort can consume more of a provider's budget and increase latency. Panel and judge token/cost usage is reported back to Pi through `AgentToolResult.usage`, so it appears in Pi's session cost accounting.
+In the default `available` mode, Pi decides whether a prompt warrants a panel. If you want a guaranteed run, use `/fusion <prompt>` for one turn or `/fusion on` for the session. Note that `/fusion on` requires a panel configured via `/fusion-setup` or `fusion.json`.
 
-**Is my code or prompt sent to other providers?**
+**Why did I get a single model's answer with no analysis?**
 
-The prompt goes to every panel model and the judge, all models you're already authed for. With **panel tools** enabled, file contents (and command output, for `all`) are also sent to every panel model's provider. Tools are off by default; only enable them where that data sharing is acceptable.
+The judge only runs when at least **two** panel models succeed. If only one responds, its full answer is returned directly. If the judge fails to produce valid analysis, you'll get a warning plus panel excerpts—use `/fusion-report` to see the full responses and diagnostics.
 
-**Why didn't fusion run when I asked?**
+**Does it work in non-interactive (`-p`) mode?**
 
-In `available` mode the model decides. If you want a guaranteed run, use `/fusion <prompt>` for one prompt or `/fusion on` for the session. `/fusion on` needs a `/fusion-setup` snapshot, `fusion.json`, or `defaultPanel` (auto-select is not enough); `/fusion-status` says “not set up” until then.
+Yes. Configure `defaultPanel` (or top-level `panel`/`judge`) in `fusion.json`. To run a named panel directly in print mode, use `/fusion-report --panel <name> <prompt>`. Add `"panelToolsConsent": true` if you want mutating panel tools in headless runs.
 
-**Why did I get one model's answer with no analysis?**
+<details>
+<summary><strong>How pi-fusion differs from OpenRouter Fusion</strong></summary>
 
-The judge synthesis only runs when **two or more** panel models succeed. If a single model answers (others failed or weren't authed), its response is returned directly. If two or more answered but the judge JSON failed, you get short excerpts and a warning; `/fusion-report` has the full text.
+- Runs against the providers and models you're already authenticated with in Pi rather than OpenRouter's hosted catalog.
+- Uses Pi's native read/search/edit tools for optional multi-turn panels instead of OpenRouter web search/fetch injection.
+- Routes panel and judge calls through Pi's model registry so provider extensions and virtual models work seamlessly, with no risk of recursive `fusion` calls.
+- Adds reusable named panels, independent panel/judge reasoning controls, interactive `/fusion-setup`, session modes (`available` / `forced` / `off`), and `/fusion-report` diagnostics.
 
-**Which models get picked, and why was one skipped?**
+</details>
 
-Only authed models are used. With no configured panel, fusion auto-selects a diverse set across providers. A configured model that isn't authed is skipped with a warning. See **How models are resolved** above, or run `/fusion-status` to see the active panel and judge.
+## Development & contributing
 
-**Does it work in non-interactive (`-p`) runs?**
-
-Yes. `/fusion-setup` and the stateful `/fusion --panel` form are interactive-only, so configure `defaultPanel` (or legacy panel/judge fields) in `fusion.json`. `/fusion-report --panel <name> <prompt>` works in print mode because it runs Fusion directly. To allow mutating panel tools without an interactive prompt, set `"panelToolsConsent": true`.
-
-**How do I see what the panel and judge actually said?**
-
-`/fusion-report [--panel <name>] <prompt>` runs fusion directly and writes the full diagnostic report into the editor — including panel text, truncation flags, token/reasoning usage, tool counts, warnings, and failed-model errors. The `fusion` tool result itself returns analysis plus short excerpts so later turns do not re-pay the full panel dump.
-
-## Commands
-
-| Command | What it does |
-|---------|--------------|
-| `/fusion-setup` | Load a named panel or customize a panel snapshot, judge, reasoning, tools, and Fusion status display (interactive mode only). |
-| `/fusion on` \| `available` \| `off` | Set the session mode (aliases: `forced`, `auto`, `disable`). `/fusion on` uses `fusion.json` / `defaultPanel` when there is no `/fusion-setup` snapshot. |
-| `/fusion` | With no argument, toggle between `available` and `forced`. |
-| `/fusion <prompt>` | Force fusion for a single prompt, then answer normally. |
-| `/fusion --panel <name> <prompt>` | Use a named panel for the first `fusion` call in this interactive agent run only, then return to the prior selection. |
-| `/fusion-status` | Show the current mode, named panel when applicable, panel snapshot, reasoning, judge, tools, and Fusion status verbosity. |
-| `/fusion-report [--panel <name>] <prompt>` | Run fusion directly and write the full panel/judge diagnostic report (truncation, token usage, tool counts, warnings, failed-model errors) into the editor; named selection also works in print mode. |
-| `/fusion-init` | Write a `.pi/fusion.json` template (confirms before overwriting; trusted projects only). |
-
-### `/fusion-setup` controls
-
-Two sections, **Models** and **Config**, with the live panel/judge selection shown at the top. **Tab** switches sections; **Enter** saves, **Esc** cancels.
-
-- **Models:** `↑/↓` move · `p` toggle panel · `j` toggle judge (independent of the panel; can be any model or left unset for auto) · `c` clear panel · `/` search.
-- **Config:** `↑/↓` move · `Space` / `←→` change a value. Settings: **Named panel** (when configured), **Panel reasoning**, **Judge reasoning**, **Panel tools** (`none` → `readonly` → `all`), **Max tool calls** (`4`/`8`/`12`/`16`/`25`/`50`/`100`), and **Fusion status** (`full` → `compact` → `off`).
-
-Selections (panel, judge, reasoning, tools, status display, and mode) are saved as a detached session snapshot and restored on `/resume`. Loading a named panel copies its resolved values; the saved snapshot does not follow later config-file edits.
-
-## Development
+Install from a local checkout with `pi install /path/to/pi-fusion` or try it directly with `pi -e .` (run `/reload` after edits—there's no build step).
 
 ```bash
-npm install    # installs peer deps for type-checking and tests
-npm run check  # tsc --noEmit
-npm test       # runs every suite in src/__tests__/
-npm pack --dry-run
+npm install         # install peer deps for typechecking and tests
+npm run check       # tsc --noEmit
+npm test            # run all test suites
+npm pack --dry-run  # inspect the published package
 ```
 
-There's no build step. Try the extension live with `pi -e .`, then `/reload` after edits.
-
-## Contributing
-
-Contributions are welcome. See [CONTRIBUTING.md](CONTRIBUTING.md) for setup and PR guidelines, [SECURITY.md](SECURITY.md) for reporting vulnerabilities, [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md), and the GitHub issue templates.
-
-## Differences from OpenRouter Fusion
-
-- Uses pi's authed models instead of OpenRouter's catalog.
-- Does not inject `openrouter:web_search` or `openrouter:web_fetch` into panel/judge calls (pi has its own tools; the outer model can still use them).
-- No recursion-depth header is needed; inner calls go through Pi's model registry (`streamSimple()`) and never see the `fusion` tool.
-- Adds named panels and interactive panel/judge/reasoning selection via `/fusion-setup`.
-- Adds session modes (`available`, `forced`, `off`), diagnostic reports (`/fusion-report`), and session-state persistence.
+Contributions are welcome! See [CONTRIBUTING.md](CONTRIBUTING.md), [SECURITY.md](SECURITY.md), and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
